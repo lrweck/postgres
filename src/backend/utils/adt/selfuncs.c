@@ -6726,6 +6726,7 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 	Oid			type;
 	int16		typlen;
 	bool		typbyval;
+	double		filter_sel = 1.0;
 	ListCell   *lc;
 
 	if (param->paramkind != PARAM_EXEC)
@@ -6752,8 +6753,7 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 			return NULL;
 		aggref = (Aggref *) tle2->expr;
 	}
-	if (aggref == NULL || aggref->aggdistinct != NIL ||
-		aggref->aggfilter != NULL)
+	if (aggref == NULL)
 		return NULL;
 	aggname = get_func_name(aggref->aggfnoid);
 	if (aggname == NULL)
@@ -6762,32 +6762,74 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 	if (type != aggref->aggtype)
 		return NULL;
 
+	subroot = list_nth_node(PlannerInfo, root->glob->subroots, sp->plan_id - 1);
+
+	/* A FILTER reduces the aggregate's input rows. */
+	if (aggref->aggfilter != NULL)
+	{
+		filter_sel = clauselist_selectivity(subroot,
+											list_make1(aggref->aggfilter),
+											0, JOIN_INNER, NULL);
+		if (filter_sel <= 0.0)
+			return NULL;
+	}
+
+	/*
+	 * DISTINCT is a no-op for min/max.  count(DISTINCT x) is handled below
+	 * from the column's ndistinct.  avg/sum(DISTINCT x) change the value in a
+	 * way a single histogram cannot describe, so leave them to the default.
+	 */
+	if (aggref->aggdistinct != NIL &&
+		(strcmp(aggname, "avg") == 0 || strcmp(aggname, "sum") == 0))
+		return NULL;
+
 	/* count(*) and count(col) need no column histogram, only the input rows */
 	if (strcmp(aggname, "count") == 0)
 	{
-		double		rows = plan->lefttree ? plan->lefttree->plan_rows : 0.0;
+		double		rows;
 
-		if (aggref->args != NIL)
+		if (aggref->aggdistinct != NIL)
 		{
+			VariableStatData vd;
+			bool		isdefault;
+			double		nd;
+
+			/* count(DISTINCT x): the number of distinct values, not rows */
+			if (list_length(aggref->args) != 1)
+				return NULL;
 			tle = linitial_node(TargetEntry, aggref->args);
 			if (!IsA(tle->expr, Var))
 				return NULL;
 			var = (Var *) tle->expr;
-			subroot = list_nth_node(PlannerInfo, root->glob->subroots,
-									sp->plan_id - 1);
-			rte = subroot->simple_rte_array[var->varno];
-			if (rte == NULL || rte->rtekind != RTE_RELATION)
-				return NULL;
-			stats = SearchSysCache3(STATRELATTINH,
-									ObjectIdGetDatum(rte->relid),
-									Int16GetDatum(var->varattno),
-									BoolGetDatum(false));
-			if (HeapTupleIsValid(stats))
+			examine_variable(subroot, (Node *) var, 0, &vd);
+			nd = get_variable_numdistinct(&vd, &isdefault);
+			ReleaseVariableStats(vd);
+			rows = nd;
+		}
+		else
+		{
+			rows = plan->lefttree ? plan->lefttree->plan_rows : 0.0;
+			if (aggref->args != NIL)
 			{
-				rows *= (1.0 - ((Form_pg_statistic) GETSTRUCT(stats))->stanullfrac);
-				ReleaseSysCache(stats);
+				tle = linitial_node(TargetEntry, aggref->args);
+				if (!IsA(tle->expr, Var))
+					return NULL;
+				var = (Var *) tle->expr;
+				rte = subroot->simple_rte_array[var->varno];
+				if (rte == NULL || rte->rtekind != RTE_RELATION)
+					return NULL;
+				stats = SearchSysCache3(STATRELATTINH,
+										ObjectIdGetDatum(rte->relid),
+										Int16GetDatum(var->varattno),
+										BoolGetDatum(false));
+				if (HeapTupleIsValid(stats))
+				{
+					rows *= (1.0 - ((Form_pg_statistic) GETSTRUCT(stats))->stanullfrac);
+					ReleaseSysCache(stats);
+				}
 			}
 		}
+		rows *= filter_sel;
 
 		if (type == INT8OID)
 			value = Int64GetDatum((int64) rows);
@@ -6852,7 +6894,7 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 					d1,
 					d2,
 					est;
-		double		rows = plan->lefttree ? plan->lefttree->plan_rows : 1.0;
+		double		rows = (plan->lefttree ? plan->lefttree->plan_rows : 1.0) * filter_sel;
 
 		if (!convert_to_scalar(hist.values[0], var->vartype,
 							   var->varcollid, &lo,
