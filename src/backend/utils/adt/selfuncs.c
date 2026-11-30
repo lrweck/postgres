@@ -100,6 +100,7 @@
 #include "access/brin.h"
 #include "access/brin_page.h"
 #include "access/gin.h"
+#include "access/stratnum.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/pg_collation.h"
@@ -2455,13 +2456,18 @@ rowcomparesel(PlannerInfo *root,
 			  RowCompareExpr *clause,
 			  int varRelid, JoinType jointype, SpecialJoinInfo *sjinfo)
 {
-	Selectivity s1;
-	Oid			opno = linitial_oid(clause->opnos);
-	Oid			inputcollid = linitial_oid(clause->inputcollids);
+	int			nargs = list_length(clause->largs);
 	List	   *opargs;
 	bool		is_join_clause;
+	double		eqprod;
+	Selectivity s1;
+	ListCell   *l1,
+			   *l2,
+			   *l3,
+			   *l4;
+	int			i;
 
-	/* Build equivalent arg list for single operator */
+	/* Build equivalent arg list for the leading operator. */
 	opargs = list_make2(linitial(clause->largs), linitial(clause->rargs));
 
 	/*
@@ -2470,47 +2476,80 @@ rowcomparesel(PlannerInfo *root,
 	 * leading columns and not the rest of the clause.
 	 */
 	if (varRelid != 0)
-	{
-		/*
-		 * Caller is forcing restriction mode (eg, because we are examining an
-		 * inner indexscan qual).
-		 */
 		is_join_clause = false;
-	}
 	else if (sjinfo == NULL)
-	{
-		/*
-		 * It must be a restriction clause, since it's being evaluated at a
-		 * scan node.
-		 */
 		is_join_clause = false;
-	}
 	else
-	{
-		/*
-		 * Otherwise, it's a join if there's more than one base relation used.
-		 */
 		is_join_clause = (NumRelids(root, (Node *) opargs) > 1);
+
+	/*
+	 * A row comparison is lexicographic:
+	 *   (a,b,c) < (x,y,z) = a<x OR (a=x AND (b<y OR (b=y AND c<z))).
+	 * Sum each column's selectivity, weighted by the equality of the columns
+	 * before it, instead of using the leading column alone.  The leading
+	 * column uses the strict operator for < and >; a single-column row
+	 * comparison keeps its original operator.
+	 */
+	s1 = 0.0;
+	eqprod = 1.0;
+	i = 0;
+	forfour(l1, clause->largs, l2, clause->rargs,
+			l3, clause->opnos, l4, clause->opfamilies)
+	{
+		Node	   *larg = (Node *) lfirst(l1);
+		Node	   *rarg = (Node *) lfirst(l2);
+		Oid			opno = lfirst_oid(l3);
+		Oid			opfamily = lfirst_oid(l4);
+		Oid			collid = list_nth_oid(clause->inputcollids, i);
+		Oid			thisop = opno;
+		Oid			eqop;
+		Selectivity s_op;
+		Selectivity s_eq;
+
+		if (i == 0 && nargs > 1)
+		{
+			int16		strategy;
+
+			if (clause->cmptype == COMPARE_LT ||
+				clause->cmptype == COMPARE_LE)
+				strategy = BTLessStrategyNumber;
+			else
+				strategy = BTGreaterStrategyNumber;
+			thisop = get_opfamily_member(opfamily,
+										 exprType(larg), exprType(rarg),
+										 strategy);
+			if (!OidIsValid(thisop))
+				thisop = opno;
+		}
+
+		if (is_join_clause)
+			s_op = join_selectivity(root, thisop,
+									list_make2(larg, rarg),
+									collid, jointype, sjinfo);
+		else
+			s_op = restriction_selectivity(root, thisop,
+										   list_make2(larg, rarg),
+										   collid, varRelid);
+		s1 += eqprod * s_op;
+
+		eqop = get_opfamily_member(opfamily,
+								   exprType(larg), exprType(rarg),
+								   BTEqualStrategyNumber);
+		if (!OidIsValid(eqop))
+			break;
+		if (is_join_clause)
+			s_eq = join_selectivity(root, eqop,
+									list_make2(larg, rarg),
+									collid, jointype, sjinfo);
+		else
+			s_eq = restriction_selectivity(root, eqop,
+										   list_make2(larg, rarg),
+										   collid, varRelid);
+		eqprod *= s_eq;
+		i++;
 	}
 
-	if (is_join_clause)
-	{
-		/* Estimate selectivity for a join clause. */
-		s1 = join_selectivity(root, opno,
-							  opargs,
-							  inputcollid,
-							  jointype,
-							  sjinfo);
-	}
-	else
-	{
-		/* Estimate selectivity for a restriction clause. */
-		s1 = restriction_selectivity(root, opno,
-									 opargs,
-									 inputcollid,
-									 varRelid);
-	}
-
+	CLAMP_PROBABILITY(s1);
 	return s1;
 }
 
