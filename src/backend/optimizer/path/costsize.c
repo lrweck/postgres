@@ -6438,8 +6438,8 @@ typedef struct
  * A set operation without ALL also emits each row at most once, so its key is
  * the whole output row, just like SELECT DISTINCT.  INTERSECT, EXCEPT and
  * UNION (without ALL) all qualify; with ALL they keep duplicates and are left
- * alone, as are grouping sets, which rebuild rows.  DISTINCT itself is still
- * left alone.
+ * alone, as are grouping sets, which rebuild rows.  DISTINCT is unique on its
+ * DISTINCT clause columns.
  */
 static bool
 subquery_grouping_key(RelOptInfo *rel, Bitmapset **attnos)
@@ -6453,6 +6453,9 @@ subquery_grouping_key(RelOptInfo *rel, Bitmapset **attnos)
 
 	subquery = rel->subroot->parse;
 
+	if (subquery->groupingSets)
+		return false;
+
 	if (subquery->setOperations)
 	{
 		SetOperationStmt *top = (SetOperationStmt *) subquery->setOperations;
@@ -6463,7 +6466,7 @@ subquery_grouping_key(RelOptInfo *rel, Bitmapset **attnos)
 		 * multiply rows, and no set operation can have grouping sets, but
 		 * check both for safety.
 		 */
-		if (top->all || subquery->hasTargetSRFs || subquery->groupingSets)
+		if (top->all || subquery->hasTargetSRFs)
 			return false;
 
 		foreach(lc, subquery->targetList)
@@ -6477,7 +6480,23 @@ subquery_grouping_key(RelOptInfo *rel, Bitmapset **attnos)
 		return *attnos != NULL;
 	}
 
-	if (subquery->groupingSets || subquery->groupClause == NIL)
+	/*
+	 * DISTINCT (including DISTINCT ON) is unique on the columns named in its
+	 * sort clause.
+	 */
+	if (subquery->distinctClause)
+	{
+		foreach(lc, subquery->distinctClause)
+		{
+			SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+			TargetEntry *tle = get_sortgroupclause_tle(sgc, subquery->targetList);
+
+			*attnos = bms_add_member(*attnos, tle->resno);
+		}
+		return true;
+	}
+
+	if (subquery->groupClause == NIL)
 		return false;
 
 	foreach(lc, subquery->groupClause)
