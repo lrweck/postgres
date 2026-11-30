@@ -13702,6 +13702,28 @@ $$);
 (1 row)
 
 DROP TABLE join_est_grp, join_est_grp_dim;
+-- The other side's joint count must come from its extended statistics, not from
+-- the product of the per-column counts: here a determines b, so the pair has
+-- 100 combinations, not 1000, and the product underestimates the join 10x.
+CREATE TABLE join_est_grp2 (a int, b int, v int);
+INSERT INTO join_est_grp2 SELECT i % 100, (i % 100) / 10, i % 500
+    FROM generate_series(1, 2000) i;
+CREATE TABLE join_est_grp2_dim (a int, b int);
+INSERT INTO join_est_grp2_dim SELECT i % 100, (i % 100) / 10
+    FROM generate_series(1, 10000) i;
+CREATE STATISTICS join_est_grp2_dim_s (ndistinct) ON a, b FROM join_est_grp2_dim;
+ANALYZE join_est_grp2;
+ANALYZE join_est_grp2_dim;
+SELECT * FROM check_join_est_rows($$
+    SELECT * FROM (SELECT a, b, sum(v) FROM join_est_grp2 GROUP BY a, b) g
+        JOIN join_est_grp2_dim d USING (a, b)
+$$);
+ estimated | actual 
+-----------+--------
+     10000 |  10000
+(1 row)
+
+DROP TABLE join_est_grp2, join_est_grp2_dim;
 -- A multi-column equijoin multiplies the per-column selectivities, which takes
 -- the join columns to be independent on both sides.  A statistics object that
 -- covers them on both relations gives the joint count instead.
