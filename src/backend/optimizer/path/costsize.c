@@ -5875,8 +5875,47 @@ subquery_grouping_key(RelOptInfo *rel, Bitmapset **attnos)
 		return false;
 
 	subquery = rel->subroot->parse;
-	if (subquery->setOperations || subquery->groupingSets ||
-		subquery->groupClause == NIL)
+	if (subquery->groupingSets)
+		return false;
+
+	/*
+	 * UNION/INTERSECT/EXCEPT without ALL remove duplicate rows, so the output
+	 * is unique on the whole row.  A join that equates every output column
+	 * therefore cannot exceed the other side's row count.
+	 */
+	if (subquery->setOperations)
+	{
+		SetOperationStmt *sop = (SetOperationStmt *) subquery->setOperations;
+
+		if (sop->all)
+			return false;
+		foreach(lc, subquery->targetList)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+			if (!tle->resjunk)
+				*attnos = bms_add_member(*attnos, tle->resno);
+		}
+		return true;
+	}
+
+	/*
+	 * DISTINCT (including DISTINCT ON) is unique on the columns named in its
+	 * sort clause.
+	 */
+	if (subquery->distinctClause)
+	{
+		foreach(lc, subquery->distinctClause)
+		{
+			SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+			TargetEntry *tle = get_sortgroupclause_tle(sgc, subquery->targetList);
+
+			*attnos = bms_add_member(*attnos, tle->resno);
+		}
+		return true;
+	}
+
+	if (subquery->groupClause == NIL)
 		return false;
 
 	foreach(lc, subquery->groupClause)
