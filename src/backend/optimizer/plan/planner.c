@@ -380,6 +380,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	glob->subplans = NIL;
 	glob->subpaths = NIL;
 	glob->subroots = NIL;
+	glob->subplan_nodes = NIL;
 	glob->rewindPlanIDs = NULL;
 	glob->finalrtable = NIL;
 	glob->allRelids = NULL;
@@ -644,6 +645,9 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 		}
 		SS_finalize_plan(root, top_plan);
 	}
+
+	/* every plan tree has a SubPlan node in the registry */
+	Assert(list_length(glob->subplan_nodes) == list_length(glob->subplans));
 
 	/* final cleanup of the plan */
 	Assert(glob->finalrtable == NIL);

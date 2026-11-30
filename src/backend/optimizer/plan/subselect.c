@@ -571,6 +571,7 @@ build_subplan(PlannerInfo *root, Plan *plan, Path *path,
 	root->glob->subpaths = lappend(root->glob->subpaths, path);
 	root->glob->subroots = lappend(root->glob->subroots, subroot);
 	splan->plan_id = list_length(root->glob->subplans);
+	root->glob->subplan_nodes = lappend(root->glob->subplan_nodes, splan);
 
 	if (splan->isInitPlan)
 		root->init_plans = lappend(root->init_plans, splan);
@@ -590,6 +591,31 @@ build_subplan(PlannerInfo *root, Plan *plan, Path *path,
 	cost_subplan(root, splan, plan);
 
 	return result;
+}
+
+/*
+ * find_subplan_for_param
+ *		Return the SubPlan that computes the given PARAM_EXEC, or NULL.
+ *
+ * The registry is built while subplans are created.  It is valid only during
+ * planning: the SubPlan nodes may be copied or discarded by setrefs.
+ */
+SubPlan *
+find_subplan_for_param(PlannerInfo *root, int paramid)
+{
+	ListCell   *lc;
+
+	if (paramid < 0)
+		return NULL;
+
+	foreach(lc, root->glob->subplan_nodes)
+	{
+		SubPlan    *splan = lfirst_node(SubPlan, lc);
+
+		if (list_member_int(splan->setParam, paramid))
+			return splan;
+	}
+	return NULL;
 }
 
 /*
@@ -1071,6 +1097,7 @@ SS_process_ctes(PlannerInfo *root)
 		root->glob->subpaths = lappend(root->glob->subpaths, best_path);
 		root->glob->subroots = lappend(root->glob->subroots, subroot);
 		splan->plan_id = list_length(root->glob->subplans);
+		root->glob->subplan_nodes = lappend(root->glob->subplan_nodes, splan);
 
 		root->init_plans = lappend(root->init_plans, splan);
 
@@ -3518,6 +3545,7 @@ SS_make_initplan_from_plan(PlannerInfo *root,
 	node = makeNode(SubPlan);
 	node->subLinkType = EXPR_SUBLINK;
 	node->plan_id = list_length(root->glob->subplans);
+	root->glob->subplan_nodes = lappend(root->glob->subplan_nodes, node);
 	node->plan_name = subroot->plan_name;
 	node->isInitPlan = true;
 	get_first_col_type(plan, &node->firstColType, &node->firstColTypmod,
