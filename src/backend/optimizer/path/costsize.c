@@ -6441,17 +6441,55 @@ typedef struct
  * alone, as are grouping sets, which rebuild rows.  DISTINCT is unique on its
  * DISTINCT clause columns.
  */
-static bool
-subquery_grouping_key(RelOptInfo *rel, Bitmapset **attnos)
+static PlannerInfo *
+rel_subroot(PlannerInfo *root, RelOptInfo *rel)
 {
-	Query	   *subquery;
+	RangeTblEntry *rte;
+	PlannerInfo *cteroot;
+	Index		levelsup;
+	int			ndx = 0;
+	int			plan_id;
+	ListCell   *lc;
+
+	if (rel->subroot != NULL)
+		return rel->subroot;
+	if (rel->reloptkind != RELOPT_BASEREL || rel->relid == 0)
+		return NULL;
+	rte = root->simple_rte_array[rel->relid];
+	if (rte == NULL || rte->rtekind != RTE_CTE || rte->self_reference)
+		return NULL;
+
+	cteroot = root;
+	levelsup = rte->ctelevelsup;
+	while (levelsup-- > 0)
+	{
+		cteroot = cteroot->parent_root;
+		if (cteroot == NULL)
+			return NULL;
+	}
+	foreach(lc, cteroot->parse->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+		if (strcmp(cte->ctename, rte->ctename) == 0)
+			break;
+		ndx++;
+	}
+	if (lc == NULL || ndx >= list_length(cteroot->cte_plan_ids))
+		return NULL;
+	plan_id = list_nth_int(cteroot->cte_plan_ids, ndx);
+	if (plan_id <= 0)
+		return NULL;
+	return list_nth_node(PlannerInfo, root->glob->subroots, plan_id - 1);
+}
+
+static bool
+subquery_grouping_key(PlannerInfo *subroot, Bitmapset **attnos)
+{
+	Query	   *subquery = subroot->parse;
 	ListCell   *lc;
 
 	*attnos = NULL;
-	if (rel->subroot == NULL)
-		return false;
-
-	subquery = rel->subroot->parse;
 
 	if (subquery->groupingSets)
 		return false;
@@ -6587,6 +6625,7 @@ joinrel_unique_key_selectivity(PlannerInfo *root,
 {
 	Relids		other_relids = otherrel->relids;
 	JoinUniqueKey *keys;
+	PlannerInfo *subroot;
 	Bitmapset  *joined = NULL;
 	int			nkeys = 0;
 	ListCell   *lc;
@@ -6596,7 +6635,8 @@ joinrel_unique_key_selectivity(PlannerInfo *root,
 		list_length(restrictlist) < 1)
 		return -1.0;
 
-	if (uniquerel->subroot == NULL &&
+	subroot = rel_subroot(root, uniquerel);
+	if (subroot == NULL &&
 		(uniquerel->reloptkind != RELOPT_BASEREL ||
 		 !relation_has_unique_key(uniquerel)))
 		return -1.0;
@@ -6676,7 +6716,7 @@ joinrel_unique_key_selectivity(PlannerInfo *root,
 		}
 	}
 
-	if (uniquerel->subroot != NULL)
+	if (subroot != NULL)
 	{
 		Bitmapset  *keyattnums = NULL;
 		List	   *othervars = NIL;
@@ -6684,7 +6724,7 @@ joinrel_unique_key_selectivity(PlannerInfo *root,
 		double		nd_other;
 		int			j;
 
-		if (!subquery_grouping_key(uniquerel, &keyattnums) ||
+		if (!subquery_grouping_key(subroot, &keyattnums) ||
 			!bms_is_subset(keyattnums, joined))
 		{
 			bms_free(keyattnums);
