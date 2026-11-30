@@ -5436,6 +5436,29 @@ SELECT * FROM check_join_est_rows($$
 $$);
 DROP TABLE join_est_vv;
 
+-- A UNION (without ALL) and a DISTINCT output are unique on the whole row, so a
+-- join that equates every output column cannot exceed the other side's rows.
+CREATE TABLE join_est_setop (a int, b int);
+CREATE TABLE join_est_setop2 (a int, b int);
+INSERT INTO join_est_setop SELECT i % 100, (i % 100) / 10 FROM generate_series(1, 2000) i;
+INSERT INTO join_est_setop2 SELECT i % 100, (i % 100) / 10 FROM generate_series(1, 2000) i;
+CREATE TABLE join_est_setop_dim (a int, b int);
+INSERT INTO join_est_setop_dim SELECT i % 100, (i % 100) / 10 FROM generate_series(1, 10000) i;
+CREATE STATISTICS join_est_setop_dim_s (ndistinct) ON a, b FROM join_est_setop_dim;
+ANALYZE join_est_setop;
+ANALYZE join_est_setop2;
+ANALYZE join_est_setop_dim;
+SELECT * FROM check_join_est_rows($$
+    SELECT * FROM (SELECT a, b FROM join_est_setop
+                   UNION SELECT a, b FROM join_est_setop2) u
+        JOIN join_est_setop_dim d USING (a, b)
+$$);
+SELECT * FROM check_join_est_rows($$
+    SELECT * FROM (SELECT DISTINCT a, b FROM join_est_setop) x
+        JOIN join_est_setop_dim d USING (a, b)
+$$);
+DROP TABLE join_est_setop, join_est_setop2, join_est_setop_dim;
+
 -- A join column that is restricted by a comparison on itself sees only part of
 -- its distribution, so the join is estimated from the conditional distribution
 -- rather than from the whole column.  It matters when the restriction excludes a
