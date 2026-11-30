@@ -110,9 +110,11 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/plannodes.h"
 #include "optimizer/clauses.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/subselect.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/plancat.h"
@@ -124,6 +126,7 @@
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/numeric.h"
 #include "utils/date.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
@@ -6689,6 +6692,213 @@ convert_timevalue_to_scalar(Datum value, Oid typid, bool *failure)
 }
 
 
+
+/*
+ * estimate_subplan_const
+ *		Approximate the value of an uncorrelated scalar aggregate.
+ *
+ * A comparison against a scalar subquery becomes a PARAM_EXEC whose value is
+ * not known at plan time, so eqsel() and scalarltsel() fall back on a generic
+ * constant.  When the subplan is an uncorrelated single aggregate over one
+ * plain column, derive a usable value from the column's histogram and the
+ * aggregate's input row count: min/max from the histogram bounds, avg from the
+ * mean, sum from the mean times the input rows, count from the input rows.
+ *
+ * Returns a Const to substitute for the Param, or NULL when the case is not
+ * handled.  Only uncorrelated InitPlans are considered here; a correlated
+ * subquery produces a different value for every outer row.
+ */
+static Node *
+estimate_subplan_const(PlannerInfo *root, Param *param)
+{
+	SubPlan    *sp;
+	Plan	   *plan;
+	Agg		   *agg;
+	Aggref	   *aggref = NULL;
+	TargetEntry *tle;
+	char	   *aggname;
+	Var		   *var;
+	PlannerInfo *subroot;
+	RangeTblEntry *rte;
+	HeapTuple	stats;
+	AttStatsSlot hist;
+	Datum		value;
+	Oid			type;
+	int16		typlen;
+	bool		typbyval;
+	ListCell   *lc;
+
+	if (param->paramkind != PARAM_EXEC)
+		return NULL;
+
+	sp = find_subplan_for_param(root, param->paramid);
+	if (sp == NULL || !sp->isInitPlan || sp->parParam != NIL)
+		return NULL;
+
+	plan = planner_subplan_get_plan(root, sp);
+	if (plan == NULL || !IsA(plan, Agg))
+		return NULL;
+	agg = (Agg *) plan;
+	if (agg->numCols != 0)
+		return NULL;
+
+	foreach(lc, agg->plan.targetlist)
+	{
+		TargetEntry *tle2 = lfirst_node(TargetEntry, lc);
+
+		if (tle2->resjunk)
+			continue;
+		if (!IsA(tle2->expr, Aggref) || aggref != NULL)
+			return NULL;
+		aggref = (Aggref *) tle2->expr;
+	}
+	if (aggref == NULL || aggref->aggdistinct != NIL ||
+		aggref->aggfilter != NULL)
+		return NULL;
+	aggname = get_func_name(aggref->aggfnoid);
+	if (aggname == NULL)
+		return NULL;
+	type = param->paramtype;
+	if (type != aggref->aggtype)
+		return NULL;
+
+	/* count(*) and count(col) need no column histogram, only the input rows */
+	if (strcmp(aggname, "count") == 0)
+	{
+		double		rows = plan->lefttree ? plan->lefttree->plan_rows : 0.0;
+
+		if (aggref->args != NIL)
+		{
+			tle = linitial_node(TargetEntry, aggref->args);
+			if (!IsA(tle->expr, Var))
+				return NULL;
+			var = (Var *) tle->expr;
+			subroot = list_nth_node(PlannerInfo, root->glob->subroots,
+									sp->plan_id - 1);
+			rte = subroot->simple_rte_array[var->varno];
+			if (rte == NULL || rte->rtekind != RTE_RELATION)
+				return NULL;
+			stats = SearchSysCache3(STATRELATTINH,
+									ObjectIdGetDatum(rte->relid),
+									Int16GetDatum(var->varattno),
+									BoolGetDatum(false));
+			if (HeapTupleIsValid(stats))
+			{
+				rows *= (1.0 - ((Form_pg_statistic) GETSTRUCT(stats))->stanullfrac);
+				ReleaseSysCache(stats);
+			}
+		}
+
+		if (type == INT8OID)
+			value = Int64GetDatum((int64) rows);
+		else if (type == INT4OID)
+			value = Int32GetDatum((int32) rows);
+		else if (type == FLOAT8OID)
+			value = Float8GetDatum(rows);
+		else if (type == NUMERICOID)
+			value = DirectFunctionCall1(float8_numeric, Float8GetDatum(rows));
+		else
+			return NULL;
+
+		get_typlenbyval(type, &typlen, &typbyval);
+		return (Node *) makeConst(type, param->paramtypmod, param->paramcollid,
+								  typlen, value, false, typbyval);
+	}
+
+	/* min/max/avg/sum need a plain column and its histogram */
+	if (aggref->args == NIL)
+		return NULL;
+	tle = linitial_node(TargetEntry, aggref->args);
+	if (!IsA(tle->expr, Var))
+		return NULL;
+	var = (Var *) tle->expr;
+	if (var->varattno <= 0)
+		return NULL;
+
+	subroot = list_nth_node(PlannerInfo, root->glob->subroots, sp->plan_id - 1);
+	rte = subroot->simple_rte_array[var->varno];
+	if (rte == NULL || rte->rtekind != RTE_RELATION)
+		return NULL;
+	stats = SearchSysCache3(STATRELATTINH,
+							ObjectIdGetDatum(rte->relid),
+							Int16GetDatum(var->varattno),
+							BoolGetDatum(false));
+	if (!HeapTupleIsValid(stats))
+		return NULL;
+	if (!get_attstatsslot(&hist, stats, STATISTIC_KIND_HISTOGRAM,
+						  InvalidOid, ATTSTATSSLOT_VALUES) || hist.nvalues < 2)
+	{
+		ReleaseSysCache(stats);
+		return NULL;
+	}
+
+	if (strcmp(aggname, "min") == 0 || strcmp(aggname, "max") == 0)
+	{
+		if (type != var->vartype)
+		{
+			free_attstatsslot(&hist);
+			ReleaseSysCache(stats);
+			return NULL;
+		}
+		value = (strcmp(aggname, "min") == 0) ?
+			hist.values[0] : hist.values[hist.nvalues - 1];
+		get_typlenbyval(type, &typlen, &typbyval);
+		value = datumCopy(value, typbyval, typlen);
+	}
+	else
+	{
+		double		lo,
+					hi,
+					d1,
+					d2,
+					est;
+		double		rows = plan->lefttree ? plan->lefttree->plan_rows : 1.0;
+
+		if (!convert_to_scalar(hist.values[0], var->vartype,
+							   var->varcollid, &lo,
+							   hist.values[0], hist.values[0],
+							   var->vartype, &d1, &d2) ||
+			!convert_to_scalar(hist.values[hist.nvalues - 1],
+							   var->vartype, var->varcollid, &hi,
+							   hist.values[hist.nvalues - 1],
+							   hist.values[hist.nvalues - 1],
+							   var->vartype, &d1, &d2))
+		{
+			free_attstatsslot(&hist);
+			ReleaseSysCache(stats);
+			return NULL;
+		}
+		est = (lo + hi) / 2.0;
+		if (strcmp(aggname, "sum") == 0)
+			est *= rows;
+
+		if (type == FLOAT8OID)
+			value = Float8GetDatum(est);
+		else if (type == FLOAT4OID)
+			value = Float4GetDatum((float4) est);
+		else if (type == NUMERICOID)
+			value = DirectFunctionCall1(float8_numeric, Float8GetDatum(est));
+		else if (type == INT8OID)
+			value = Int64GetDatum((int64) est);
+		else if (type == INT4OID)
+			value = Int32GetDatum((int32) est);
+		else
+		{
+			free_attstatsslot(&hist);
+			ReleaseSysCache(stats);
+			return NULL;
+		}
+		get_typlenbyval(type, &typlen, &typbyval);
+	}
+
+	free_attstatsslot(&hist);
+	ReleaseSysCache(stats);
+
+	return (Node *) makeConst(type, param->paramtypmod, param->paramcollid,
+							  typlen, value, false, typbyval);
+}
+
+
 /*
  * get_restriction_variable
  *		Examine the args of a restriction clause to see if it's of the
@@ -6742,6 +6952,13 @@ get_restriction_variable(PlannerInfo *root, List *args, int varRelid,
 	{
 		*varonleft = true;
 		*other = estimate_expression_value(root, rdata.var);
+		if (IsA(*other, Param))
+		{
+			Node	   *c = estimate_subplan_const(root, (Param *) *other);
+
+			if (c != NULL)
+				*other = c;
+		}
 		/* Assume we need no ReleaseVariableStats(rdata) here */
 		return true;
 	}
@@ -6750,6 +6967,13 @@ get_restriction_variable(PlannerInfo *root, List *args, int varRelid,
 	{
 		*varonleft = false;
 		*other = estimate_expression_value(root, vardata->var);
+		if (IsA(*other, Param))
+		{
+			Node	   *c = estimate_subplan_const(root, (Param *) *other);
+
+			if (c != NULL)
+				*other = c;
+		}
 		/* Assume we need no ReleaseVariableStats(*vardata) here */
 		*vardata = rdata;
 		return true;
