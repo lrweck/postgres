@@ -5821,6 +5821,16 @@ join_ndistinct_of_vars(PlannerInfo *root, RelOptInfo *rel, List *vars)
 	if (have_rows && relation_has_unique_key_for(rel, vars))
 		return rel->tuples;
 
+	/*
+	 * Prefer a joint count from extended statistics.  The per-column product
+	 * takes the columns to be independent, which overestimates the count (and
+	 * therefore underestimates the join) when one column determines another.
+	 * Fall back to the product only when no statistics object covers a subset.
+	 */
+	if (rel != NULL && estimate_join_ndistinct(root, rel, vars, &nd))
+		return have_rows ? Min(nd, rel->tuples) : nd;
+
+	nd = 1.0;
 	foreach(lc, vars)
 	{
 		Var		   *var = lfirst_node(Var, lc);
