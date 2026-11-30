@@ -5210,6 +5210,24 @@ $$);
 
 DROP TABLE join_est_uniq, join_est_ref, join_est_null;
 
+-- A grouped MATERIALIZED CTE is unique on its grouping columns.  Its own row
+-- estimate is the group count, so the join above it must use that count even
+-- when the base relation has no extended statistics.
+CREATE TABLE join_est_gcte (a int, b int, u int);
+INSERT INTO join_est_gcte SELECT i % 100, (i % 100) / 10, i % 500
+    FROM generate_series(1, 2000) i;
+CREATE TABLE join_est_gcte_dim (a int, b int);
+INSERT INTO join_est_gcte_dim SELECT i % 100, (i % 100) / 10
+    FROM generate_series(1, 10000) i;
+CREATE STATISTICS join_est_gcte_dim_s (ndistinct) ON a, b FROM join_est_gcte_dim;
+ANALYZE join_est_gcte;
+ANALYZE join_est_gcte_dim;
+SELECT * FROM check_join_est_rows($$
+    WITH x AS MATERIALIZED (SELECT a, b, sum(u) FROM join_est_gcte GROUP BY a, b)
+    SELECT * FROM x JOIN join_est_gcte_dim d USING (a, b)
+$$);
+DROP TABLE join_est_gcte, join_est_gcte_dim;
+
 -- The joint distinct count of the other side cannot exceed its row count.  When
 -- that side is itself a join, its per-column counts multiply to far more than
 -- its rows, and without the cap the key's bound collapses to a single row.
