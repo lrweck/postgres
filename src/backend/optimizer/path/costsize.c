@@ -6290,11 +6290,11 @@ joinrel_multivariate_selectivity(PlannerInfo *root,
 
 	*keyclauses = NIL;
 
-	if (outer_rel->reloptkind != RELOPT_BASEREL ||
-		inner_rel->reloptkind != RELOPT_BASEREL ||
-		outer_rel->statlist == NIL || inner_rel->statlist == NIL)
-		return -1.0;
-
+	/*
+	 * Either side may be a join relation or a CTE: its RelOptInfo has no
+	 * statistics list, but its Vars still point at base relations, which do.
+	 * Let estimate_join_ndistinct() decide whether the columns are covered.
+	 */
 	foreach(lc, restrictlist)
 	{
 		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);

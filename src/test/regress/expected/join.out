@@ -13734,6 +13734,29 @@ $$);
 (1 row)
 
 DROP TABLE join_est_mv, join_est_mv_ref;
+-- A MATERIALIZED CTE is planned separately, so the join above it sees no base
+-- statistics.  When the CTE is a simple projection, the base relation's joint
+-- count still applies.
+CREATE TABLE join_est_cte (a int, b int, k int);
+INSERT INTO join_est_cte SELECT i % 100, (i % 100) / 10, i % 500
+    FROM generate_series(1, 2000) i;
+CREATE TABLE join_est_cte_dim (a int, b int);
+INSERT INTO join_est_cte_dim SELECT i % 100, (i % 100) / 10
+    FROM generate_series(1, 10000) i;
+CREATE STATISTICS join_est_cte_s (ndistinct) ON a, b FROM join_est_cte;
+CREATE STATISTICS join_est_cte_dim_s (ndistinct) ON a, b FROM join_est_cte_dim;
+ANALYZE join_est_cte;
+ANALYZE join_est_cte_dim;
+SELECT * FROM check_join_est_rows($$
+    WITH x AS MATERIALIZED (SELECT * FROM join_est_cte WHERE k > 0)
+    SELECT * FROM x JOIN join_est_cte_dim USING (a, b)
+$$);
+ estimated | actual 
+-----------+--------
+    199600 | 199600
+(1 row)
+
+DROP TABLE join_est_cte, join_est_cte_dim;
 -- A comparison between two columns of one relation is not a constant, but both
 -- distributions are known: the estimate is the average of P(a < v) over b,
 -- the same expectation the inequality join estimate uses across relations.
