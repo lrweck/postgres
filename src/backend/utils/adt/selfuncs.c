@@ -104,6 +104,7 @@
 #include "access/tableam.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_operator.h"
+#include "catalog/pg_namespace_d.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_statistic_ext.h"
 #include "executor/nodeAgg.h"
@@ -6743,15 +6744,42 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 	if (agg->numCols != 0)
 		return NULL;
 
-	foreach(lc, agg->plan.targetlist)
+	/*
+	 * The Param is one output column of the subplan.  Its position in
+	 * setParam is the position of the aggregate in the target list; this is
+	 * what makes a multi-aggregate subquery ((min(x), max(y))) work, one
+	 * comparison at a time.
+	 */
 	{
-		TargetEntry *tle2 = lfirst_node(TargetEntry, lc);
+		int			outidx = -1;
+		int			pos = 0;
 
-		if (tle2->resjunk)
-			continue;
-		if (!IsA(tle2->expr, Aggref) || aggref != NULL)
+		foreach(lc, sp->setParam)
+		{
+			if (lfirst_int(lc) == param->paramid)
+			{
+				outidx = pos;
+				break;
+			}
+			pos++;
+		}
+		if (outidx < 0)
 			return NULL;
-		aggref = (Aggref *) tle2->expr;
+
+		pos = 0;
+		foreach(lc, agg->plan.targetlist)
+		{
+			TargetEntry *tle2 = lfirst_node(TargetEntry, lc);
+
+			if (tle2->resjunk)
+				continue;
+			if (pos++ != outidx)
+				continue;
+			if (!IsA(tle2->expr, Aggref))
+				return NULL;
+			aggref = (Aggref *) tle2->expr;
+			break;
+		}
 	}
 	if (aggref == NULL)
 		return NULL;
@@ -6779,12 +6807,19 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 	 * from the column's ndistinct.  avg/sum(DISTINCT x) change the value in a
 	 * way a single histogram cannot describe, so leave them to the default.
 	 */
-	if (aggref->aggdistinct != NIL &&
-		(strcmp(aggname, "avg") == 0 || strcmp(aggname, "sum") == 0))
+{
+	bool		builtin = (get_func_namespace(aggref->aggfnoid) == PG_CATALOG_NAMESPACE);
+	bool		is_min = builtin && strcmp(aggname, "min") == 0;
+	bool		is_max = builtin && strcmp(aggname, "max") == 0;
+	bool		is_avg = builtin && strcmp(aggname, "avg") == 0;
+	bool		is_sum = builtin && strcmp(aggname, "sum") == 0;
+	bool		is_count = builtin && strcmp(aggname, "count") == 0;
+
+	if (aggref->aggdistinct != NIL && (is_avg || is_sum))
 		return NULL;
 
 	/* count(*) and count(col) need no column histogram, only the input rows */
-	if (strcmp(aggname, "count") == 0)
+	if (is_count)
 	{
 		double		rows;
 
@@ -6874,7 +6909,7 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 		return NULL;
 	}
 
-	if (strcmp(aggname, "min") == 0 || strcmp(aggname, "max") == 0)
+	if (is_min || is_max)
 	{
 		if (type != var->vartype)
 		{
@@ -6882,8 +6917,7 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 			ReleaseSysCache(stats);
 			return NULL;
 		}
-		value = (strcmp(aggname, "min") == 0) ?
-			hist.values[0] : hist.values[hist.nvalues - 1];
+		value = is_min ? hist.values[0] : hist.values[hist.nvalues - 1];
 		get_typlenbyval(type, &typlen, &typbyval);
 		value = datumCopy(value, typbyval, typlen);
 	}
@@ -6911,8 +6945,9 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 			return NULL;
 		}
 		est = (lo + hi) / 2.0;
-		if (strcmp(aggname, "sum") == 0)
+		if (is_sum)
 			est *= rows;
+		/* any other (custom) aggregate over the column: midpoint proxy */
 
 		if (type == FLOAT8OID)
 			value = Float8GetDatum(est);
@@ -6938,6 +6973,7 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 
 	return (Node *) makeConst(type, param->paramtypmod, param->paramcollid,
 							  typlen, value, false, typbyval);
+	}
 }
 
 
