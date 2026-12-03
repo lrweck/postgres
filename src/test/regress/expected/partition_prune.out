@@ -1806,19 +1806,22 @@ EXPLAIN (COSTS OFF) SELECT tableoid::regclass as part, a, b FROM part WHERE a IS
 (4 rows)
 
 EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM part p(x) ORDER BY x;
-                  QUERY PLAN                   
------------------------------------------------
- Sort
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Gather Merge
    Output: p.x, p.b
-   Sort Key: p.x
-   ->  Append
-         ->  Seq Scan on public.part_p1 p_1
-               Output: p_1.x, p_1.b
-         ->  Seq Scan on public.part_rev p_2
-               Output: p_2.x, p_2.b
-         ->  Seq Scan on public.part_p2_p1 p_3
-               Output: p_3.x, p_3.b
-(10 rows)
+   Workers Planned: 2
+   ->  Sort
+         Output: p.x, p.b
+         Sort Key: p.x
+         ->  Parallel Append
+               ->  Parallel Seq Scan on public.part_p1 p_1
+                     Output: p_1.x, p_1.b
+               ->  Parallel Seq Scan on public.part_rev p_2
+                     Output: p_2.x, p_2.b
+               ->  Parallel Seq Scan on public.part_p2_p1 p_3
+                     Output: p_3.x, p_3.b
+(13 rows)
 
 --
 -- some more cases

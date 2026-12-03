@@ -2623,21 +2623,23 @@ SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt4_n t2, prt2 t3 WHERE t1.a = t2.a
 -- between partition keys
 EXPLAIN (COSTS OFF)
 SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 LEFT JOIN prt2 t2 ON (t1.a < t2.b);
-              QUERY PLAN              
---------------------------------------
- Nested Loop Left Join
-   ->  Append
-         ->  Seq Scan on prt1_p1 t1_1
-         ->  Seq Scan on prt1_p2 t1_2
-         ->  Seq Scan on prt1_p3 t1_3
-   ->  Append
-         ->  Seq Scan on prt2_p1 t2_1
-               Filter: (t1.a < b)
-         ->  Seq Scan on prt2_p2 t2_2
-               Filter: (t1.a < b)
-         ->  Seq Scan on prt2_p3 t2_3
-               Filter: (t1.a < b)
-(12 rows)
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Gather
+   Workers Planned: 2
+   ->  Nested Loop Left Join
+         ->  Parallel Append
+               ->  Parallel Seq Scan on prt1_p1 t1_1
+               ->  Parallel Seq Scan on prt1_p2 t1_2
+               ->  Parallel Seq Scan on prt1_p3 t1_3
+         ->  Append
+               ->  Seq Scan on prt2_p1 t2_1
+                     Filter: (t1.a < b)
+               ->  Seq Scan on prt2_p2 t2_2
+                     Filter: (t1.a < b)
+               ->  Seq Scan on prt2_p3 t2_3
+                     Filter: (t1.a < b)
+(14 rows)
 
 -- equi-join with join condition on partial keys does not qualify for
 -- partitionwise join

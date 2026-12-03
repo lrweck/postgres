@@ -120,7 +120,7 @@
  * family.  Keeping it below the CPU price keeps parallel plans attractive
  * whenever they really reduce wall time.
  */
-#define COST_IPC_SCALE 10.0
+#define COST_IPC_SCALE 4.0
 #define DEFAULT_PARALLEL_TUPLE_COST (0.1 * COST_IPC_SCALE)
 #define DEFAULT_PARALLEL_SETUP_COST  1000.0
 
