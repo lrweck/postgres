@@ -6957,15 +6957,188 @@ convert_timevalue_to_scalar(Datum value, Oid typid, bool *failure)
 
 
 /*
+ * estimate_aggregate_value
+ *		Estimate an uncorrelated min/max/avg/sum over one plain column.
+ *
+ * The histogram deliberately omits the most common values, and a
+ * low-cardinality column has no histogram at all: its values are all in the
+ * MCV list.  Consult both, so that both a wide numeric column and an OLTP
+ * column with five values get an estimate.
+ *
+ * min and max are the exact extremes of the sampled values.  avg and sum use
+ * the MCV frequencies, plus the midpoint of the non-MCV tail when a histogram
+ * exists.  Returns false when the statistics cannot describe the value.
+ */
+static bool
+estimate_aggregate_value(const char *aggname, Var *var, Oid type,
+						 HeapTuple stats, double rows, Datum *value)
+{
+	AttStatsSlot hist;
+	AttStatsSlot mcv;
+	bool		havehist;
+	bool		havemcv;
+	bool		ismin = (strcmp(aggname, "min") == 0);
+	bool		ismax = (strcmp(aggname, "max") == 0);
+	int16		typlen;
+	bool		typbyval;
+	int			i;
+
+	havehist = get_attstatsslot(&hist, stats, STATISTIC_KIND_HISTOGRAM,
+								InvalidOid, ATTSTATSSLOT_VALUES);
+	havemcv = get_attstatsslot(&mcv, stats, STATISTIC_KIND_MCV,
+							   InvalidOid,
+							   ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
+
+	if ((!havehist || hist.nvalues == 0) && (!havemcv || mcv.nvalues == 0))
+		goto fail;
+
+	if (ismin || ismax)
+	{
+		double		best = 0;
+		Datum		bestdatum = (Datum) 0;
+		bool		havebest = false;
+
+		if (type != var->vartype)
+			goto fail;
+
+		for (i = 0; i < (havehist ? hist.nvalues : 0); i++)
+		{
+			double		v,
+						d1,
+						d2;
+
+			if (!convert_to_scalar(hist.values[i], var->vartype,
+								   var->varcollid, &v,
+								   hist.values[i], hist.values[i],
+								   var->vartype, &d1, &d2))
+				goto fail;
+			if (!havebest || (ismin ? v < best : v > best))
+			{
+				best = v;
+				bestdatum = hist.values[i];
+				havebest = true;
+			}
+		}
+		for (i = 0; i < (havemcv ? mcv.nvalues : 0); i++)
+		{
+			double		v,
+						d1,
+						d2;
+
+			if (!convert_to_scalar(mcv.values[i], var->vartype,
+								   var->varcollid, &v,
+								   mcv.values[i], mcv.values[i],
+								   var->vartype, &d1, &d2))
+				goto fail;
+			if (!havebest || (ismin ? v < best : v > best))
+			{
+				best = v;
+				bestdatum = mcv.values[i];
+				havebest = true;
+			}
+		}
+		if (!havebest)
+			goto fail;
+
+		get_typlenbyval(type, &typlen, &typbyval);
+		*value = datumCopy(bestdatum, typbyval, typlen);
+	}
+	else
+	{
+		double		nullfrac = ((Form_pg_statistic) GETSTRUCT(stats))->stanullfrac;
+		double		nonnull = 1.0 - nullfrac;
+		double		mcvsum = 0.0;
+		double		mcvfreq = 0.0;
+		double		mean;
+		double		d1,
+					d2;
+
+		if (nonnull <= 0)
+			goto fail;
+
+		for (i = 0; i < (havemcv ? mcv.nvalues : 0); i++)
+		{
+			double		v;
+
+			if (!convert_to_scalar(mcv.values[i], var->vartype,
+								   var->varcollid, &v,
+								   mcv.values[i], mcv.values[i],
+								   var->vartype, &d1, &d2))
+				goto fail;
+			mcvsum += v * mcv.numbers[i];
+			mcvfreq += mcv.numbers[i];
+		}
+
+		if (havehist && hist.nvalues >= 2)
+		{
+			double		lo,
+						hi,
+						mid,
+						tail;
+
+			if (!convert_to_scalar(hist.values[0], var->vartype,
+								   var->varcollid, &lo,
+								   hist.values[0], hist.values[0],
+								   var->vartype, &d1, &d2) ||
+				!convert_to_scalar(hist.values[hist.nvalues - 1],
+								   var->vartype, var->varcollid, &hi,
+								   hist.values[hist.nvalues - 1],
+								   hist.values[hist.nvalues - 1],
+								   var->vartype, &d1, &d2))
+				goto fail;
+			mid = (lo + hi) / 2.0;
+			tail = nonnull - mcvfreq;
+			if (tail < 0)
+				tail = 0;
+			mean = (mcvsum + tail * mid) / nonnull;
+		}
+		else if (mcvfreq > 0)
+			mean = mcvsum / mcvfreq;
+		else
+			goto fail;
+
+		if (strcmp(aggname, "sum") == 0)
+			mean *= rows * nonnull;
+
+		if (type == FLOAT8OID)
+			*value = Float8GetDatum(mean);
+		else if (type == FLOAT4OID)
+			*value = Float4GetDatum((float4) mean);
+		else if (type == NUMERICOID)
+			*value = DirectFunctionCall1(float8_numeric, Float8GetDatum(mean));
+		else if (type == INT8OID)
+			*value = Int64GetDatum((int64) mean);
+		else if (type == INT4OID)
+			*value = Int32GetDatum((int32) mean);
+		else
+			goto fail;
+	}
+
+	if (havehist)
+		free_attstatsslot(&hist);
+	if (havemcv)
+		free_attstatsslot(&mcv);
+	return true;
+
+fail:
+	if (havehist)
+		free_attstatsslot(&hist);
+	if (havemcv)
+		free_attstatsslot(&mcv);
+	return false;
+}
+
+/*
  * estimate_subplan_const
  *		Approximate the value of an uncorrelated scalar aggregate.
  *
  * A comparison against a scalar subquery becomes a PARAM_EXEC whose value is
  * not known at plan time, so eqsel() and scalarltsel() fall back on a generic
  * constant.  When the subplan is an uncorrelated single aggregate over one
- * plain column, derive a usable value from the column's histogram and the
- * aggregate's input row count: min/max from the histogram bounds, avg from the
- * mean, sum from the mean times the input rows, count from the input rows.
+ * plain column, derive a usable value from the column statistics and the
+ * aggregate's input row count: min/max from the extreme MCV or histogram
+ * bound, avg from the mean, sum from the mean times the non-null input rows,
+ * count from the input rows.
  *
  * Returns a Const to substitute for the Param, or NULL when the case is not
  * handled.  Only uncorrelated InitPlans are considered here; a correlated
@@ -6984,7 +7157,6 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 	PlannerInfo *subroot;
 	RangeTblEntry *rte;
 	HeapTuple	stats;
-	AttStatsSlot hist;
 	Datum		value;
 	Oid			type;
 	int16		typlen;
@@ -7068,7 +7240,7 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 								  typlen, value, false, typbyval);
 	}
 
-	/* min/max/avg/sum need a plain column and its histogram */
+	/* min/max/avg/sum need a plain column and its statistics */
 	if (aggref->args == NIL)
 		return NULL;
 	tle = linitial_node(TargetEntry, aggref->args);
@@ -7088,75 +7260,17 @@ estimate_subplan_const(PlannerInfo *root, Param *param)
 							BoolGetDatum(false));
 	if (!HeapTupleIsValid(stats))
 		return NULL;
-	if (!get_attstatsslot(&hist, stats, STATISTIC_KIND_HISTOGRAM,
-						  InvalidOid, ATTSTATSSLOT_VALUES) || hist.nvalues < 2)
+
+	if (!estimate_aggregate_value(aggname, var, type, stats,
+								  plan->lefttree ? plan->lefttree->plan_rows : 1.0,
+								  &value))
 	{
 		ReleaseSysCache(stats);
 		return NULL;
 	}
-
-	if (strcmp(aggname, "min") == 0 || strcmp(aggname, "max") == 0)
-	{
-		if (type != var->vartype)
-		{
-			free_attstatsslot(&hist);
-			ReleaseSysCache(stats);
-			return NULL;
-		}
-		value = (strcmp(aggname, "min") == 0) ?
-			hist.values[0] : hist.values[hist.nvalues - 1];
-		get_typlenbyval(type, &typlen, &typbyval);
-		value = datumCopy(value, typbyval, typlen);
-	}
-	else
-	{
-		double		lo,
-					hi,
-					d1,
-					d2,
-					est;
-		double		rows = plan->lefttree ? plan->lefttree->plan_rows : 1.0;
-
-		if (!convert_to_scalar(hist.values[0], var->vartype,
-							   var->varcollid, &lo,
-							   hist.values[0], hist.values[0],
-							   var->vartype, &d1, &d2) ||
-			!convert_to_scalar(hist.values[hist.nvalues - 1],
-							   var->vartype, var->varcollid, &hi,
-							   hist.values[hist.nvalues - 1],
-							   hist.values[hist.nvalues - 1],
-							   var->vartype, &d1, &d2))
-		{
-			free_attstatsslot(&hist);
-			ReleaseSysCache(stats);
-			return NULL;
-		}
-		est = (lo + hi) / 2.0;
-		if (strcmp(aggname, "sum") == 0)
-			est *= rows;
-
-		if (type == FLOAT8OID)
-			value = Float8GetDatum(est);
-		else if (type == FLOAT4OID)
-			value = Float4GetDatum((float4) est);
-		else if (type == NUMERICOID)
-			value = DirectFunctionCall1(float8_numeric, Float8GetDatum(est));
-		else if (type == INT8OID)
-			value = Int64GetDatum((int64) est);
-		else if (type == INT4OID)
-			value = Int32GetDatum((int32) est);
-		else
-		{
-			free_attstatsslot(&hist);
-			ReleaseSysCache(stats);
-			return NULL;
-		}
-		get_typlenbyval(type, &typlen, &typbyval);
-	}
-
-	free_attstatsslot(&hist);
 	ReleaseSysCache(stats);
 
+	get_typlenbyval(type, &typlen, &typbyval);
 	return (Node *) makeConst(type, param->paramtypmod, param->paramcollid,
 							  typlen, value, false, typbyval);
 }
