@@ -2183,6 +2183,24 @@ strip_array_coercion(Node *node)
 }
 
 /*
+ * adjust_disjoint_for_nulls
+ *		Fix the null fraction over-subtraction in the disjoint formula.
+ *
+ * For "x <> ALL (array)", a NULL x makes every element comparison NULL, so
+ * the result is never true.  The per-element selectivity s2 = 1 - eq - nullfrac
+ * therefore already carries the null fraction, and the disjoint formula
+ * 1 - sum(1 - s2) charges it once per element instead of once.  Add the extra
+ * copies back; the caller re-checks the range.
+ */
+static Selectivity
+adjust_disjoint_for_nulls(Selectivity s, int nelems, double nullfrac)
+{
+	if (nelems > 1 && nullfrac > 0.0)
+		s += (nelems - 1) * nullfrac;
+	return s;
+}
+
+/*
  *		scalararraysel		- Selectivity of ScalarArrayOpExpr Node.
  */
 Selectivity
@@ -2195,6 +2213,8 @@ scalararraysel(PlannerInfo *root,
 {
 	Oid			operator = clause->opno;
 	bool		useOr = clause->useOr;
+	VariableStatData vardata;
+	double		nullfrac = 0.0;
 	bool		isEquality = false;
 	bool		isInequality = false;
 	Node	   *leftop;
@@ -2278,6 +2298,15 @@ scalararraysel(PlannerInfo *root,
 		isEquality = true;
 	else if (oprsel == F_NEQSEL || oprsel == F_NEQJOINSEL)
 		isInequality = true;
+
+	/*
+	 * Fetch the left operand's null fraction: the disjoint formula below
+	 * charges it once per array element, and we add the extra copies back.
+	 */
+	examine_variable(root, leftop, varRelid, &vardata);
+	if (HeapTupleIsValid(vardata.statsTuple))
+		nullfrac = ((Form_pg_statistic) GETSTRUCT(vardata.statsTuple))->stanullfrac;
+	ReleaseVariableStats(vardata);
 
 	/*
 	 * We consider three cases:
@@ -2382,6 +2411,15 @@ scalararraysel(PlannerInfo *root,
 			}
 		}
 
+		/*
+		 * Only for restriction clauses: in a join clause the per-element
+		 * selectivity comes from the join estimator, which does not subtract
+		 * the null fraction, so there is nothing to add back.
+		 */
+		if (!useOr && isInequality && !is_join_clause)
+			s1disjoint = adjust_disjoint_for_nulls(s1disjoint, num_elems,
+												   nullfrac);
+
 		/* accept disjoint-probability estimate if in range */
 		if ((useOr ? isEquality : isInequality) &&
 			s1disjoint >= 0.0 && s1disjoint <= 1.0)
@@ -2456,6 +2494,11 @@ scalararraysel(PlannerInfo *root,
 					s1disjoint += s2 - 1.0;
 			}
 		}
+
+		if (!useOr && isInequality && !is_join_clause)
+			s1disjoint = adjust_disjoint_for_nulls(s1disjoint,
+												   list_length(arrayexpr->elements),
+												   nullfrac);
 
 		/* accept disjoint-probability estimate if in range */
 		if ((useOr ? isEquality : isInequality) &&
