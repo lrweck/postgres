@@ -115,6 +115,80 @@ clauselist_selectivity(PlannerInfo *root,
  *	  is false, all extended statistics will be ignored, and only per-column
  *	  statistics will be used.
  */
+/*
+ * clauses_are_contradictory
+ *		True if no row can satisfy all the clauses.
+ *
+ * Uses predicate_refuted_by(), the proof machinery also used for partition
+ * pruning: the conjunction implies NOT c for some clause c exactly when some
+ * other clause refutes c.  Passing the whole list as the clause side is sound
+ * because a clause never refutes itself.
+ *
+ * The list length is capped: the check is quadratic in the number of clauses
+ * and only the short lists of ordinary queries are worth it.
+ */
+static bool
+clauses_are_contradictory(List *clauses)
+{
+	List	   *exprs = NIL;
+	ListCell   *lc;
+
+	if (list_length(clauses) < 2 || list_length(clauses) > 20)
+		return false;
+
+	/* the caller's list may hold RestrictInfos; predicate_refuted_by wants Exprs */
+	foreach(lc, clauses)
+	{
+		Node	   *clause = (Node *) lfirst(lc);
+
+		if (IsA(clause, RestrictInfo))
+			clause = (Node *) ((RestrictInfo *) clause)->clause;
+		exprs = lappend(exprs, clause);
+	}
+
+	foreach(lc, exprs)
+	{
+		Node	   *clause = (Node *) lfirst(lc);
+
+		if (predicate_refuted_by(list_make1(clause), exprs, false))
+		{
+			list_free(exprs);
+			return true;
+		}
+	}
+	list_free(exprs);
+	return false;
+}
+
+/*
+ * or_clauses_are_tautology
+ *		True for "x IS NULL OR x IS NOT NULL".
+ *
+ * NullTest never returns NULL, so this pair is TRUE for every row, including
+ * rows where x is NULL.  More general tautologies such as "a OR NOT a" are
+ * not claimed here: a NULL argument makes those NULL, not TRUE.
+ */
+static bool
+or_clauses_are_tautology(List *clauses)
+{
+	NullTest   *a;
+	NullTest   *b;
+
+	if (list_length(clauses) != 2)
+		return false;
+	a = (NullTest *) linitial(clauses);
+	b = (NullTest *) lsecond(clauses);
+	if (IsA(a, RestrictInfo))
+		a = (NullTest *) ((RestrictInfo *) a)->clause;
+	if (IsA(b, RestrictInfo))
+		b = (NullTest *) ((RestrictInfo *) b)->clause;
+	if (!IsA(a, NullTest) || !IsA(b, NullTest))
+		return false;
+	if (a->nulltesttype == b->nulltesttype)
+		return false;
+	return equal(a->arg, b->arg);
+}
+
 Selectivity
 clauselist_selectivity_ext(PlannerInfo *root,
 						   List *clauses,
@@ -138,6 +212,14 @@ clauselist_selectivity_ext(PlannerInfo *root,
 		return clause_selectivity_ext(root, (Node *) linitial(clauses),
 									  varRelid, jointype, sjinfo,
 									  use_extended_stats);
+
+	/*
+	 * A conjunction that refutes itself selects nothing.  Short-circuit to
+	 * zero instead of letting the per-clause product report a nonzero
+	 * estimate for a contradictory qual.
+	 */
+	if (clauses_are_contradictory(clauses))
+		return 0.0;
 
 	/*
 	 * Determine if these clauses reference a single relation.  If so, and if
@@ -370,6 +452,9 @@ clauselist_selectivity_or(PlannerInfo *root,
 	Bitmapset  *estimatedclauses = NULL;
 	ListCell   *lc;
 	int			listidx;
+
+	if (or_clauses_are_tautology(clauses))
+		return 1.0;
 
 	/*
 	 * Determine if these clauses reference a single relation.  If so, and if
