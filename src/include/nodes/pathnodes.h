@@ -183,6 +183,9 @@ typedef struct PlannerGlobal
 	/* PlannerInfos for SubPlan nodes */
 	List	   *subroots pg_node_attr(read_write_ignore);
 
+	/* SubPlan nodes, for lookup by Param id during planning */
+	List	   *subplan_nodes pg_node_attr(read_write_ignore);
+
 	/* names already used for subplans (list of C strings) */
 	List	   *subplanNames pg_node_attr(read_write_ignore);
 
@@ -1028,6 +1031,17 @@ typedef struct RelOptInfo
 	 */
 	/* estimated number of result tuples */
 	Cardinality rows;
+
+	/*
+	 * When this join relation attaches a base relation through its unique
+	 * key, that relation cannot offer more distinct rows than the other
+	 * side has distinct values of the join column.  Record the tightest
+	 * such bound: the rangetable index it applies to (0 if none) and the
+	 * row bound.  Any column of that relation is limited by it, because a
+	 * unique key determines the whole row.
+	 */
+	Index		join_cap_varno;
+	Cardinality join_cap_rows;
 
 	/*
 	 * per-relation planner control

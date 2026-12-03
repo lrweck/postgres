@@ -15,6 +15,8 @@
 #include "postgres.h"
 
 #include "nodes/nodeFuncs.h"
+#include "access/htup_details.h"
+#include "catalog/pg_statistic.h"
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
@@ -113,6 +115,157 @@ clauselist_selectivity(PlannerInfo *root,
  *	  is false, all extended statistics will be ignored, and only per-column
  *	  statistics will be used.
  */
+/*
+ * clauses_are_contradictory
+ *		True if no row can satisfy all the clauses.
+ *
+ * Uses predicate_refuted_by(), the proof machinery also used for partition
+ * pruning: the conjunction implies NOT c for some clause c exactly when some
+ * other clause refutes c.  Passing the whole list as the clause side is sound
+ * because a clause never refutes itself.
+ *
+ * The list length is capped: the check is quadratic in the number of clauses
+ * and only the short lists of ordinary queries are worth it.
+ */
+static bool
+clauses_are_contradictory(List *clauses)
+{
+	List	   *exprs = NIL;
+	ListCell   *lc;
+
+	if (list_length(clauses) < 2 || list_length(clauses) > 20)
+		return false;
+
+	/* the caller's list may hold RestrictInfos; predicate_refuted_by wants Exprs */
+	foreach(lc, clauses)
+	{
+		Node	   *clause = (Node *) lfirst(lc);
+
+		if (IsA(clause, RestrictInfo))
+			clause = (Node *) ((RestrictInfo *) clause)->clause;
+		exprs = lappend(exprs, clause);
+	}
+
+	foreach(lc, exprs)
+	{
+		Node	   *clause = (Node *) lfirst(lc);
+
+		if (predicate_refuted_by(list_make1(clause), exprs, false))
+		{
+			list_free(exprs);
+			return true;
+		}
+	}
+	list_free(exprs);
+	return false;
+}
+
+/*
+ * remove_implied_clauses
+ *		Drop clauses that are implied by another clause of the same list.
+ *
+ * The selectivity of a conjunction is estimated as the product of independent
+ * per-clause selectivities.  When one clause implies another, multiplying both
+ * counts the same rows twice: with y having no NULLs and five values,
+ * "y = 1 AND y > 0" was estimated at 0.81 of its real row count, "y = 1 AND
+ * y <> 2" at 0.71 and "y = 1 AND y IN (1,2)" at 0.40.
+ *
+ * predicate_implied_by() is the strong implication prover used by partition
+ * pruning, so a dropped clause is provably redundant.  Equivalent clauses
+ * (each implies the other) keep the first one.  The list length is capped
+ * because the check is quadratic.
+ */
+static List *
+remove_implied_clauses(List *clauses)
+{
+	List	   *exprs = NIL;
+	List	   *keep = NIL;
+	ListCell   *lc;
+	int			i;
+
+	if (list_length(clauses) < 2 || list_length(clauses) > 10)
+		return clauses;
+
+	foreach(lc, clauses)
+	{
+		Node	   *clause = (Node *) lfirst(lc);
+
+		if (IsA(clause, RestrictInfo))
+			clause = (Node *) ((RestrictInfo *) clause)->clause;
+		exprs = lappend(exprs, clause);
+	}
+
+	i = 0;
+	foreach(lc, exprs)
+	{
+		Node	   *expr = (Node *) lfirst(lc);
+		bool		redundant = false;
+		ListCell   *lc2;
+		int			j = 0;
+
+		foreach(lc2, exprs)
+		{
+			Node	   *other = (Node *) lfirst(lc2);
+
+			if (j != i &&
+				predicate_implied_by(list_make1(expr), list_make1(other),
+									 false))
+			{
+				/*
+				 * "other" implies "expr".  If they imply each other they are
+				 * equivalent, and the earlier one is kept.
+				 */
+				if (!(predicate_implied_by(list_make1(other),
+										   list_make1(expr), false) && j > i))
+				{
+					redundant = true;
+					break;
+				}
+			}
+			j++;
+		}
+
+		if (!redundant)
+			keep = lappend(keep, list_nth(clauses, i));
+		i++;
+	}
+
+	list_free(exprs);
+
+	if (list_length(keep) == list_length(clauses))
+		return clauses;
+	return keep;
+}
+
+/*
+ * or_clauses_are_tautology
+ *		True for "x IS NULL OR x IS NOT NULL".
+ *
+ * NullTest never returns NULL, so this pair is TRUE for every row, including
+ * rows where x is NULL.  More general tautologies such as "a OR NOT a" are
+ * not claimed here: a NULL argument makes those NULL, not TRUE.
+ */
+static bool
+or_clauses_are_tautology(List *clauses)
+{
+	NullTest   *a;
+	NullTest   *b;
+
+	if (list_length(clauses) != 2)
+		return false;
+	a = (NullTest *) linitial(clauses);
+	b = (NullTest *) lsecond(clauses);
+	if (IsA(a, RestrictInfo))
+		a = (NullTest *) ((RestrictInfo *) a)->clause;
+	if (IsA(b, RestrictInfo))
+		b = (NullTest *) ((RestrictInfo *) b)->clause;
+	if (!IsA(a, NullTest) || !IsA(b, NullTest))
+		return false;
+	if (a->nulltesttype == b->nulltesttype)
+		return false;
+	return equal(a->arg, b->arg);
+}
+
 Selectivity
 clauselist_selectivity_ext(PlannerInfo *root,
 						   List *clauses,
@@ -136,6 +289,17 @@ clauselist_selectivity_ext(PlannerInfo *root,
 		return clause_selectivity_ext(root, (Node *) linitial(clauses),
 									  varRelid, jointype, sjinfo,
 									  use_extended_stats);
+
+	/*
+	 * A conjunction that refutes itself selects nothing.  Short-circuit to
+	 * zero instead of letting the per-clause product report a nonzero
+	 * estimate for a contradictory qual.
+	 */
+	if (clauses_are_contradictory(clauses))
+		return 0.0;
+
+	/* multiply only clauses that are not implied by another one */
+	clauses = remove_implied_clauses(clauses);
 
 	/*
 	 * Determine if these clauses reference a single relation.  If so, and if
@@ -368,6 +532,9 @@ clauselist_selectivity_or(PlannerInfo *root,
 	Bitmapset  *estimatedclauses = NULL;
 	ListCell   *lc;
 	int			listidx;
+
+	if (or_clauses_are_tautology(clauses))
+		return 1.0;
 
 	/*
 	 * Determine if these clauses reference a single relation.  If so, and if
@@ -675,6 +842,36 @@ clause_selectivity(PlannerInfo *root,
 }
 
 /*
+ * nullfrac_of_bool_var
+ *		Null fraction of a boolean Var (possibly under a RelabelType), or 0.
+ *
+ * Used by the NOT case below: "NOT b" is true only when b is false, so the
+ * null fraction of b must be subtracted from 1 - P(b is true).  Only Var
+ * arguments carry a meaningful null fraction here; for anything else we
+ * cannot tell, so we leave the estimate alone.
+ */
+static double
+nullfrac_of_bool_var(PlannerInfo *root, Node *arg, int varRelid)
+{
+	VariableStatData vardata;
+	double		nullfrac = 0.0;
+	Node	   *node = arg;
+
+	while (node && IsA(node, RelabelType))
+		node = (Node *) ((RelabelType *) node)->arg;
+
+	if (node == NULL || !IsA(node, Var) || exprType(node) != BOOLOID)
+		return 0.0;
+
+	examine_variable(root, node, varRelid, &vardata);
+	if (HeapTupleIsValid(vardata.statsTuple))
+		nullfrac = ((Form_pg_statistic) GETSTRUCT(vardata.statsTuple))->stanullfrac;
+	ReleaseVariableStats(vardata);
+
+	return nullfrac;
+}
+
+/*
  * clause_selectivity_ext -
  *	  Extended version of clause_selectivity().  If "use_extended_stats" is
  *	  false, all extended statistics will be ignored, and only per-column
@@ -803,13 +1000,17 @@ clause_selectivity_ext(PlannerInfo *root,
 	}
 	else if (is_notclause(clause))
 	{
-		/* inverse of the selectivity of the underlying clause */
-		s1 = 1.0 - clause_selectivity_ext(root,
-										  (Node *) get_notclausearg((Expr *) clause),
-										  varRelid,
-										  jointype,
-										  sjinfo,
-										  use_extended_stats);
+		/*
+		 * Inverse of the selectivity of the underlying clause, minus the
+		 * fraction of rows where it is NULL (those do not satisfy NOT).
+		 */
+		Node	   *notarg = (Node *) get_notclausearg((Expr *) clause);
+
+		s1 = 1.0 - clause_selectivity_ext(root, notarg, varRelid,
+										  jointype, sjinfo,
+										  use_extended_stats) -
+			nullfrac_of_bool_var(root, notarg, varRelid);
+		CLAMP_PROBABILITY(s1);
 	}
 	else if (is_andclause(clause))
 	{
