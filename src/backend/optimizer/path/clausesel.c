@@ -161,6 +161,83 @@ clauses_are_contradictory(List *clauses)
 }
 
 /*
+ * remove_implied_clauses
+ *		Drop clauses that are implied by another clause of the same list.
+ *
+ * The selectivity of a conjunction is estimated as the product of independent
+ * per-clause selectivities.  When one clause implies another, multiplying both
+ * counts the same rows twice: with y having no NULLs and five values,
+ * "y = 1 AND y > 0" was estimated at 0.81 of its real row count, "y = 1 AND
+ * y <> 2" at 0.71 and "y = 1 AND y IN (1,2)" at 0.40.
+ *
+ * predicate_implied_by() is the strong implication prover used by partition
+ * pruning, so a dropped clause is provably redundant.  Equivalent clauses
+ * (each implies the other) keep the first one.  The list length is capped
+ * because the check is quadratic.
+ */
+static List *
+remove_implied_clauses(List *clauses)
+{
+	List	   *exprs = NIL;
+	List	   *keep = NIL;
+	ListCell   *lc;
+	int			i;
+
+	if (list_length(clauses) < 2 || list_length(clauses) > 10)
+		return clauses;
+
+	foreach(lc, clauses)
+	{
+		Node	   *clause = (Node *) lfirst(lc);
+
+		if (IsA(clause, RestrictInfo))
+			clause = (Node *) ((RestrictInfo *) clause)->clause;
+		exprs = lappend(exprs, clause);
+	}
+
+	i = 0;
+	foreach(lc, exprs)
+	{
+		Node	   *expr = (Node *) lfirst(lc);
+		bool		redundant = false;
+		ListCell   *lc2;
+		int			j = 0;
+
+		foreach(lc2, exprs)
+		{
+			Node	   *other = (Node *) lfirst(lc2);
+
+			if (j != i &&
+				predicate_implied_by(list_make1(expr), list_make1(other),
+									 false))
+			{
+				/*
+				 * "other" implies "expr".  If they imply each other they are
+				 * equivalent, and the earlier one is kept.
+				 */
+				if (!(predicate_implied_by(list_make1(other),
+										   list_make1(expr), false) && j > i))
+				{
+					redundant = true;
+					break;
+				}
+			}
+			j++;
+		}
+
+		if (!redundant)
+			keep = lappend(keep, list_nth(clauses, i));
+		i++;
+	}
+
+	list_free(exprs);
+
+	if (list_length(keep) == list_length(clauses))
+		return clauses;
+	return keep;
+}
+
+/*
  * or_clauses_are_tautology
  *		True for "x IS NULL OR x IS NOT NULL".
  *
@@ -220,6 +297,9 @@ clauselist_selectivity_ext(PlannerInfo *root,
 	 */
 	if (clauses_are_contradictory(clauses))
 		return 0.0;
+
+	/* multiply only clauses that are not implied by another one */
+	clauses = remove_implied_clauses(clauses);
 
 	/*
 	 * Determine if these clauses reference a single relation.  If so, and if
