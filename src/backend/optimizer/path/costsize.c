@@ -111,6 +111,17 @@
 #include "parser/parsetree.h"
 #include "utils/lsyscache.h"
 #include "utils/selfuncs.h"
+
+/*
+ * Temp file I/O does not benefit from the OS page cache and is much slower
+ * than a sequential page read.  Measured on this machine with the hash join
+ * spill repro (t1u 1M x t2u 200k, ndistinct on (a,b)): four batches take
+ * 1571 ms against 854 ms for the same join with one batch, for 2416 inner
+ * blocks written (plus the read-back and the outer batches).  Charging the
+ * spilled pages at 30x seq_page_cost reproduces that ~717 ms in the model
+ * (the non-spilling plan costs 854 ms, so the spill is ~0.84 of its cost).
+ */
+#define COST_TEMP_PAGE 30.0
 #include "utils/spccache.h"
 #include "utils/tuplesort.h"
 
@@ -4820,8 +4831,8 @@ initial_cost_hashjoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 		double		innerpages = page_size(inner_path_rows,
 										   inner_path->pathtarget->width);
 
-		startup_cost += seq_page_cost * innerpages;
-		run_cost += seq_page_cost * (innerpages + 2 * outerpages);
+		startup_cost += COST_TEMP_PAGE * innerpages;
+		run_cost += COST_TEMP_PAGE * (innerpages + 2 * outerpages);
 	}
 
 	/* CPU costs left for later */
