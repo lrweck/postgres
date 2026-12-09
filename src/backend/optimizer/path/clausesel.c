@@ -841,35 +841,6 @@ clause_selectivity(PlannerInfo *root,
 								  jointype, sjinfo, true);
 }
 
-/*
- * nullfrac_of_bool_var
- *		Null fraction of a boolean Var (possibly under a RelabelType), or 0.
- *
- * Used by the NOT case below: "NOT b" is true only when b is false, so the
- * null fraction of b must be subtracted from 1 - P(b is true).  Only Var
- * arguments carry a meaningful null fraction here; for anything else we
- * cannot tell, so we leave the estimate alone.
- */
-static double
-nullfrac_of_bool_var(PlannerInfo *root, Node *arg, int varRelid)
-{
-	VariableStatData vardata;
-	double		nullfrac = 0.0;
-	Node	   *node = arg;
-
-	while (node && IsA(node, RelabelType))
-		node = (Node *) ((RelabelType *) node)->arg;
-
-	if (node == NULL || !IsA(node, Var) || exprType(node) != BOOLOID)
-		return 0.0;
-
-	examine_variable(root, node, varRelid, &vardata);
-	if (HeapTupleIsValid(vardata.statsTuple))
-		nullfrac = ((Form_pg_statistic) GETSTRUCT(vardata.statsTuple))->stanullfrac;
-	ReleaseVariableStats(vardata);
-
-	return nullfrac;
-}
 
 /*
  * clause_selectivity_ext -
@@ -1000,17 +971,29 @@ clause_selectivity_ext(PlannerInfo *root,
 	}
 	else if (is_notclause(clause))
 	{
-		/*
-		 * Inverse of the selectivity of the underlying clause, minus the
-		 * fraction of rows where it is NULL (those do not satisfy NOT).
-		 */
-		Node	   *notarg = (Node *) get_notclausearg((Expr *) clause);
+		Node	   *arg = (Node *) get_notclausearg((Expr *) clause);
+		VariableStatData vardata;
 
-		s1 = 1.0 - clause_selectivity_ext(root, notarg, varRelid,
-										  jointype, sjinfo,
-										  use_extended_stats) -
-			nullfrac_of_bool_var(root, notarg, varRelid);
-		CLAMP_PROBABILITY(s1);
+		/*
+		 * A NOT of a nullable boolean is not "1 - selectivity(arg)": NULL
+		 * values are neither true nor false.  When the argument has
+		 * statistics, let booltestsel() estimate the FALSE case, which
+		 * subtracts the null fraction.  Without statistics, keep the
+		 * original estimate and the caller's use_extended_stats setting.
+		 */
+		examine_variable(root, arg, varRelid, &vardata);
+		if (HeapTupleIsValid(vardata.statsTuple))
+		{
+			ReleaseVariableStats(vardata);
+			s1 = booltestsel(root, IS_FALSE, arg, varRelid, jointype, sjinfo);
+		}
+		else
+		{
+			ReleaseVariableStats(vardata);
+			s1 = 1.0 - clause_selectivity_ext(root, arg, varRelid,
+											  jointype, sjinfo,
+											  use_extended_stats);
+		}
 	}
 	else if (is_andclause(clause))
 	{
