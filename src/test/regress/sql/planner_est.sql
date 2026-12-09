@@ -156,4 +156,21 @@ CREATE TEMP TABLE char_table_1 AS
 ANALYZE char_table_1;
 EXPLAIN (COSTS OFF) SELECT * FROM char_table_1 WHERE c < 'Q';
 
+--
+-- A NOT of a nullable boolean under a DISTINCT whose key is unique in the base
+-- relation: the DISTINCT returns the base rows unchanged, so the key's null
+-- fraction must survive the grouping adjustment.  Expect 200 rows, matching
+-- the 200 true rows that are not NULL in the table.
+--
+CREATE TABLE not_nullable_dist AS
+  SELECT CASE WHEN i < 100 THEN true WHEN i < 300 THEN false END AS a, i AS u
+  FROM generate_series(1, 10000) i;
+ANALYZE not_nullable_dist;
+
+SELECT explain_mask_costs($$
+SELECT * FROM (SELECT DISTINCT a, u FROM not_nullable_dist) s WHERE NOT a;$$,
+true, true, false, true);
+
+DROP TABLE not_nullable_dist;
+
 DROP FUNCTION explain_mask_costs(text, bool, bool, bool, bool);
