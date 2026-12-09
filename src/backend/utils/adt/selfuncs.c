@@ -4681,6 +4681,106 @@ selfjoin_mcv_list(RelOptInfo *rel, List *vars)
 }
 
 /*
+ * resolve_var_to_base
+ *		Follow a Var through subquery/CTE projections to its base relation.
+ *
+ * A CTE or subquery hides the base relation from the join estimator, so its
+ * extended statistics are not visible.  When the projection is a simple Var
+ * (including SELECT *), the output's distinct counts are the base column's,
+ * and the join can use the base relation's statistics.  Returns false when the
+ * chain is not a simple Var projection.
+ */
+static bool
+resolve_var_to_base(PlannerInfo *root, Var *var, PlannerInfo **baseroot,
+					Var **basevar)
+{
+	int			depth = 0;
+
+	while (var != NULL && depth++ < 10)
+	{
+		RangeTblEntry *rte;
+		PlannerInfo *subroot = NULL;
+		Query	   *subquery;
+		List	   *subtlist;
+		TargetEntry *ste;
+		Var		   *inner;
+
+		if (var->varlevelsup != 0)
+			return false;
+		rte = root->simple_rte_array[var->varno];
+		if (rte == NULL)
+			return false;
+
+		if (rte->rtekind == RTE_RELATION)
+		{
+			*baseroot = root;
+			*basevar = var;
+			return true;
+		}
+
+		if (rte->rtekind == RTE_SUBQUERY && !rte->inh)
+		{
+			subroot = find_base_rel(root, var->varno)->subroot;
+		}
+		else if (rte->rtekind == RTE_CTE && !rte->self_reference)
+		{
+			PlannerInfo *cteroot = root;
+			Index		levelsup = rte->ctelevelsup;
+			int			ndx = 0;
+			int			plan_id;
+			ListCell   *lc;
+
+			while (levelsup-- > 0)
+			{
+				cteroot = cteroot->parent_root;
+				if (cteroot == NULL)
+					return false;
+			}
+
+			foreach(lc, cteroot->parse->cteList)
+			{
+				CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+				if (strcmp(cte->ctename, rte->ctename) == 0)
+					break;
+				ndx++;
+			}
+			if (lc == NULL || ndx >= list_length(cteroot->cte_plan_ids))
+				return false;
+			plan_id = list_nth_int(cteroot->cte_plan_ids, ndx);
+			if (plan_id <= 0)
+				return false;
+			subroot = list_nth_node(PlannerInfo, root->glob->subroots,
+									plan_id - 1);
+		}
+		else
+			return false;
+
+		if (subroot == NULL)
+			return false;
+
+		subquery = subroot->parse;
+		if (subquery->setOperations || subquery->groupingSets)
+			return false;
+
+		subtlist = subquery->returningList ? subquery->returningList :
+			subquery->targetList;
+		ste = get_tle_by_resno(subtlist, var->varattno);
+		if (ste == NULL || ste->resjunk)
+			return false;
+
+		inner = (Var *) ste->expr;
+		if (inner == NULL || !IsA(inner, Var))
+			return false;
+
+		root = subroot;
+		var = inner;
+	}
+
+	return false;
+}
+
+/*
  * estimate_join_ndistinct
  *		The joint distinct count of a set of columns, from extended statistics.
  *
@@ -4696,8 +4796,90 @@ estimate_join_ndistinct(PlannerInfo *root, RelOptInfo *rel, List *vars,
 	ListCell   *lc;
 	double		nd = 1.0;
 
-	if (rel->statlist == NIL || list_length(vars) < 2)
+	if (list_length(vars) < 2)
 		return false;
+
+	/*
+	 * A CTE or subquery hides the base relation's extended statistics from
+	 * the join.  When every column is a simple projection of the same base
+	 * relation, use that relation's joint count.
+	 */
+	if (rel == NULL || rel->statlist == NIL)
+	{
+		PlannerInfo *baseroot = NULL;
+		RelOptInfo *baserel = NULL;
+		List	   *basevars = NIL;
+		bool		ok = true;
+
+		foreach(lc, vars)
+		{
+			Var		   *var = lfirst_node(Var, lc);
+			PlannerInfo *br;
+			Var		   *bv;
+			RelOptInfo *r;
+
+			if (!resolve_var_to_base(root, var, &br, &bv))
+			{
+				ok = false;
+				break;
+			}
+			r = find_base_rel(br, bv->varno);
+			if (baserel == NULL)
+			{
+				baseroot = br;
+				baserel = r;
+			}
+			else if (baseroot != br || baserel != r)
+			{
+				ok = false;
+				break;
+			}
+			basevars = lappend(basevars, bv);
+		}
+
+		if (ok && baserel != NULL && baserel->statlist != NIL)
+		{
+			List	   *bvarinfos = NIL;
+			double		base_nd = 1.0;
+			bool		base_matched = false;
+
+			foreach(lc, basevars)
+			{
+				VariableStatData vd;
+
+				examine_variable(baseroot, (Node *) lfirst(lc), 0, &vd);
+				bvarinfos = add_unique_group_var(baseroot, bvarinfos,
+												 (Node *) lfirst(lc), &vd);
+				ReleaseVariableStats(vd);
+			}
+
+			while (bvarinfos)
+			{
+				double		mvndistinct;
+
+				if (estimate_multivariate_ndistinct(baseroot, baserel,
+													&bvarinfos, &mvndistinct))
+				{
+					base_nd *= mvndistinct;
+					base_matched = true;
+				}
+				else
+				{
+					foreach(lc, bvarinfos)
+						base_nd *= ((GroupVarInfo *) lfirst(lc))->ndistinct;
+					bvarinfos = NIL;
+				}
+			}
+
+			if (base_matched)
+			{
+				*ndistinct = base_nd;
+				return true;
+			}
+		}
+	}
+
+
 
 	foreach(lc, vars)
 	{
