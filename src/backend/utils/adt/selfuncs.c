@@ -1761,6 +1761,35 @@ booltestsel(PlannerInfo *root, BoolTestType booltesttype, Node *arg,
 
 	examine_variable(root, arg, varRelid, &vardata);
 
+	/*
+	 * (NOT x) IS <test> is x IS <swapped test>: NOT does not change the NULL
+	 * set, only which non-null value counts.  Descend while there are no
+	 * statistics for the whole expression.
+	 */
+	while (!HeapTupleIsValid(vardata.statsTuple) && is_notclause(arg))
+	{
+		ReleaseVariableStats(vardata);
+		switch (booltesttype)
+		{
+			case IS_TRUE:
+				booltesttype = IS_FALSE;
+				break;
+			case IS_FALSE:
+				booltesttype = IS_TRUE;
+				break;
+			case IS_NOT_TRUE:
+				booltesttype = IS_NOT_FALSE;
+				break;
+			case IS_NOT_FALSE:
+				booltesttype = IS_NOT_TRUE;
+				break;
+			default:
+				break;
+		}
+		arg = (Node *) get_notclausearg((Expr *) arg);
+		examine_variable(root, arg, varRelid, &vardata);
+	}
+
 	if (HeapTupleIsValid(vardata.statsTuple))
 	{
 		Form_pg_statistic stats;

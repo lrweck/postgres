@@ -803,13 +803,29 @@ clause_selectivity_ext(PlannerInfo *root,
 	}
 	else if (is_notclause(clause))
 	{
-		/* inverse of the selectivity of the underlying clause */
-		s1 = 1.0 - clause_selectivity_ext(root,
-										  (Node *) get_notclausearg((Expr *) clause),
-										  varRelid,
-										  jointype,
-										  sjinfo,
-										  use_extended_stats);
+		Node	   *arg = (Node *) get_notclausearg((Expr *) clause);
+		VariableStatData vardata;
+
+		/*
+		 * A NOT of a nullable boolean is not "1 - selectivity(arg)": NULL
+		 * values are neither true nor false.  When the argument has
+		 * statistics, let booltestsel() estimate the FALSE case, which
+		 * subtracts the null fraction.  Without statistics, keep the
+		 * original estimate and the caller's use_extended_stats setting.
+		 */
+		examine_variable(root, arg, varRelid, &vardata);
+		if (HeapTupleIsValid(vardata.statsTuple))
+		{
+			ReleaseVariableStats(vardata);
+			s1 = booltestsel(root, IS_FALSE, arg, varRelid, jointype, sjinfo);
+		}
+		else
+		{
+			ReleaseVariableStats(vardata);
+			s1 = 1.0 - clause_selectivity_ext(root, arg, varRelid,
+											  jointype, sjinfo,
+											  use_extended_stats);
+		}
 	}
 	else if (is_andclause(clause))
 	{
