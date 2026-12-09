@@ -5955,7 +5955,6 @@ subquery_grouping_key(PlannerInfo *subroot, Bitmapset **attnos)
 
 	if (subquery->groupClause == NIL)
 		return false;
-		return false;
 
 	foreach(lc, subquery->groupClause)
 	{
