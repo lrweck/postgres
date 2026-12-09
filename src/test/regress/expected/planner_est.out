@@ -224,4 +224,28 @@ EXPLAIN (COSTS OFF) SELECT * FROM char_table_1 WHERE c < 'Q';
    Filter: (c < 'Q'::"char")
 (2 rows)
 
+--
+-- A NOT of a nullable boolean under a DISTINCT whose key is unique in the base
+-- relation: the DISTINCT returns the base rows unchanged, so the key's null
+-- fraction must survive the grouping adjustment.  Expect 200 rows, matching
+-- the 200 true rows that are not NULL in the table.
+--
+CREATE TABLE not_nullable_dist AS
+  SELECT CASE WHEN i < 100 THEN true WHEN i < 300 THEN false END AS a, i AS u
+  FROM generate_series(1, 10000) i;
+ANALYZE not_nullable_dist;
+SELECT explain_mask_costs($$
+SELECT * FROM (SELECT DISTINCT a, u FROM not_nullable_dist) s WHERE NOT a;$$,
+true, true, false, true);
+                                       explain_mask_costs                                       
+------------------------------------------------------------------------------------------------
+ HashAggregate  (cost=N..N rows=200 width=N) (actual rows=200.00 loops=1)
+   Group Key: not_nullable_dist.a, not_nullable_dist.u
+   Batches: 1  Memory Usage: 40kB
+   ->  Seq Scan on not_nullable_dist  (cost=N..N rows=200 width=N) (actual rows=200.00 loops=1)
+         Filter: (NOT a)
+         Rows Removed by Filter: 9800
+(6 rows)
+
+DROP TABLE not_nullable_dist;
 DROP FUNCTION explain_mask_costs(text, bool, bool, bool, bool);
