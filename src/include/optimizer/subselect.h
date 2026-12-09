@@ -37,6 +37,7 @@ extern void SS_compute_initplan_cost(List *init_plans,
 									 bool *unsafe_initplans_p);
 extern void SS_attach_initplans(PlannerInfo *root, Plan *plan);
 extern void SS_finalize_plan(PlannerInfo *root, Plan *plan);
+extern SubPlan *find_subplan_for_param(PlannerInfo *root, int paramid);
 extern Param *SS_make_initplan_output_param(PlannerInfo *root,
 											Oid resulttype, int32 resulttypmod,
 											Oid resultcollation);

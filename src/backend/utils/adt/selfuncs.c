@@ -100,19 +100,23 @@
 #include "access/brin.h"
 #include "access/brin_page.h"
 #include "access/gin.h"
+#include "access/stratnum.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_operator.h"
+#include "catalog/pg_namespace_d.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_statistic_ext.h"
 #include "executor/nodeAgg.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/plannodes.h"
 #include "optimizer/clauses.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/subselect.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/plancat.h"
@@ -124,6 +128,7 @@
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/numeric.h"
 #include "utils/date.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
@@ -2451,13 +2456,18 @@ rowcomparesel(PlannerInfo *root,
 			  RowCompareExpr *clause,
 			  int varRelid, JoinType jointype, SpecialJoinInfo *sjinfo)
 {
-	Selectivity s1;
-	Oid			opno = linitial_oid(clause->opnos);
-	Oid			inputcollid = linitial_oid(clause->inputcollids);
+	int			nargs = list_length(clause->largs);
 	List	   *opargs;
 	bool		is_join_clause;
+	double		eqprod;
+	Selectivity s1;
+	ListCell   *l1,
+			   *l2,
+			   *l3,
+			   *l4;
+	int			i;
 
-	/* Build equivalent arg list for single operator */
+	/* Build equivalent arg list for the leading operator. */
 	opargs = list_make2(linitial(clause->largs), linitial(clause->rargs));
 
 	/*
@@ -2466,47 +2476,80 @@ rowcomparesel(PlannerInfo *root,
 	 * leading columns and not the rest of the clause.
 	 */
 	if (varRelid != 0)
-	{
-		/*
-		 * Caller is forcing restriction mode (eg, because we are examining an
-		 * inner indexscan qual).
-		 */
 		is_join_clause = false;
-	}
 	else if (sjinfo == NULL)
-	{
-		/*
-		 * It must be a restriction clause, since it's being evaluated at a
-		 * scan node.
-		 */
 		is_join_clause = false;
-	}
 	else
-	{
-		/*
-		 * Otherwise, it's a join if there's more than one base relation used.
-		 */
 		is_join_clause = (NumRelids(root, (Node *) opargs) > 1);
+
+	/*
+	 * A row comparison is lexicographic:
+	 *   (a,b,c) < (x,y,z) = a<x OR (a=x AND (b<y OR (b=y AND c<z))).
+	 * Sum each column's selectivity, weighted by the equality of the columns
+	 * before it, instead of using the leading column alone.  The leading
+	 * column uses the strict operator for < and >; a single-column row
+	 * comparison keeps its original operator.
+	 */
+	s1 = 0.0;
+	eqprod = 1.0;
+	i = 0;
+	forfour(l1, clause->largs, l2, clause->rargs,
+			l3, clause->opnos, l4, clause->opfamilies)
+	{
+		Node	   *larg = (Node *) lfirst(l1);
+		Node	   *rarg = (Node *) lfirst(l2);
+		Oid			opno = lfirst_oid(l3);
+		Oid			opfamily = lfirst_oid(l4);
+		Oid			collid = list_nth_oid(clause->inputcollids, i);
+		Oid			thisop = opno;
+		Oid			eqop;
+		Selectivity s_op;
+		Selectivity s_eq;
+
+		if (i == 0 && nargs > 1)
+		{
+			int16		strategy;
+
+			if (clause->cmptype == COMPARE_LT ||
+				clause->cmptype == COMPARE_LE)
+				strategy = BTLessStrategyNumber;
+			else
+				strategy = BTGreaterStrategyNumber;
+			thisop = get_opfamily_member(opfamily,
+										 exprType(larg), exprType(rarg),
+										 strategy);
+			if (!OidIsValid(thisop))
+				thisop = opno;
+		}
+
+		if (is_join_clause)
+			s_op = join_selectivity(root, thisop,
+									list_make2(larg, rarg),
+									collid, jointype, sjinfo);
+		else
+			s_op = restriction_selectivity(root, thisop,
+										   list_make2(larg, rarg),
+										   collid, varRelid);
+		s1 += eqprod * s_op;
+
+		eqop = get_opfamily_member(opfamily,
+								   exprType(larg), exprType(rarg),
+								   BTEqualStrategyNumber);
+		if (!OidIsValid(eqop))
+			break;
+		if (is_join_clause)
+			s_eq = join_selectivity(root, eqop,
+									list_make2(larg, rarg),
+									collid, jointype, sjinfo);
+		else
+			s_eq = restriction_selectivity(root, eqop,
+										   list_make2(larg, rarg),
+										   collid, varRelid);
+		eqprod *= s_eq;
+		i++;
 	}
 
-	if (is_join_clause)
-	{
-		/* Estimate selectivity for a join clause. */
-		s1 = join_selectivity(root, opno,
-							  opargs,
-							  inputcollid,
-							  jointype,
-							  sjinfo);
-	}
-	else
-	{
-		/* Estimate selectivity for a restriction clause. */
-		s1 = restriction_selectivity(root, opno,
-									 opargs,
-									 inputcollid,
-									 varRelid);
-	}
-
+	CLAMP_PROBABILITY(s1);
 	return s1;
 }
 
@@ -6871,6 +6914,290 @@ convert_timevalue_to_scalar(Datum value, Oid typid, bool *failure)
 }
 
 
+
+/*
+ * estimate_subplan_const
+ *		Approximate the value of an uncorrelated scalar aggregate.
+ *
+ * A comparison against a scalar subquery becomes a PARAM_EXEC whose value is
+ * not known at plan time, so eqsel() and scalarltsel() fall back on a generic
+ * constant.  When the subplan is an uncorrelated single aggregate over one
+ * plain column, derive a usable value from the column's histogram and the
+ * aggregate's input row count: min/max from the histogram bounds, avg from the
+ * mean, sum from the mean times the input rows, count from the input rows.
+ *
+ * Returns a Const to substitute for the Param, or NULL when the case is not
+ * handled.  Only uncorrelated InitPlans are considered here; a correlated
+ * subquery produces a different value for every outer row.
+ */
+static Node *
+estimate_subplan_const(PlannerInfo *root, Param *param)
+{
+	SubPlan    *sp;
+	Plan	   *plan;
+	Agg		   *agg;
+	Aggref	   *aggref = NULL;
+	TargetEntry *tle;
+	char	   *aggname;
+	Var		   *var;
+	PlannerInfo *subroot;
+	RangeTblEntry *rte;
+	HeapTuple	stats;
+	AttStatsSlot hist;
+	Datum		value;
+	Oid			type;
+	int16		typlen;
+	bool		typbyval;
+	double		filter_sel = 1.0;
+	ListCell   *lc;
+
+	if (param->paramkind != PARAM_EXEC)
+		return NULL;
+
+	sp = find_subplan_for_param(root, param->paramid);
+	if (sp == NULL || !sp->isInitPlan || sp->parParam != NIL)
+		return NULL;
+
+	plan = planner_subplan_get_plan(root, sp);
+	if (plan == NULL || !IsA(plan, Agg))
+		return NULL;
+	agg = (Agg *) plan;
+	if (agg->numCols != 0)
+		return NULL;
+
+	/*
+	 * The Param is one output column of the subplan.  Its position in
+	 * setParam is the position of the aggregate in the target list; this is
+	 * what makes a multi-aggregate subquery ((min(x), max(y))) work, one
+	 * comparison at a time.
+	 */
+	{
+		int			outidx = -1;
+		int			pos = 0;
+
+		foreach(lc, sp->setParam)
+		{
+			if (lfirst_int(lc) == param->paramid)
+			{
+				outidx = pos;
+				break;
+			}
+			pos++;
+		}
+		if (outidx < 0)
+			return NULL;
+
+		pos = 0;
+		foreach(lc, agg->plan.targetlist)
+		{
+			TargetEntry *tle2 = lfirst_node(TargetEntry, lc);
+
+			if (tle2->resjunk)
+				continue;
+			if (pos++ != outidx)
+				continue;
+			if (!IsA(tle2->expr, Aggref))
+				return NULL;
+			aggref = (Aggref *) tle2->expr;
+			break;
+		}
+	}
+	if (aggref == NULL)
+		return NULL;
+	aggname = get_func_name(aggref->aggfnoid);
+	if (aggname == NULL)
+		return NULL;
+	type = param->paramtype;
+	if (type != aggref->aggtype)
+		return NULL;
+
+	subroot = list_nth_node(PlannerInfo, root->glob->subroots, sp->plan_id - 1);
+
+	/* A FILTER reduces the aggregate's input rows. */
+	if (aggref->aggfilter != NULL)
+	{
+		filter_sel = clauselist_selectivity(subroot,
+											list_make1(aggref->aggfilter),
+											0, JOIN_INNER, NULL);
+		if (filter_sel <= 0.0)
+			return NULL;
+	}
+
+	/*
+	 * DISTINCT is a no-op for min/max.  count(DISTINCT x) is handled below
+	 * from the column's ndistinct.  avg/sum(DISTINCT x) change the value in a
+	 * way a single histogram cannot describe, so leave them to the default.
+	 */
+{
+	bool		builtin = (get_func_namespace(aggref->aggfnoid) == PG_CATALOG_NAMESPACE);
+	bool		is_min = builtin && strcmp(aggname, "min") == 0;
+	bool		is_max = builtin && strcmp(aggname, "max") == 0;
+	bool		is_avg = builtin && strcmp(aggname, "avg") == 0;
+	bool		is_sum = builtin && strcmp(aggname, "sum") == 0;
+	bool		is_count = builtin && strcmp(aggname, "count") == 0;
+
+	if (aggref->aggdistinct != NIL && (is_avg || is_sum))
+		return NULL;
+
+	/* count(*) and count(col) need no column histogram, only the input rows */
+	if (is_count)
+	{
+		double		rows;
+
+		if (aggref->aggdistinct != NIL)
+		{
+			VariableStatData vd;
+			bool		isdefault;
+			double		nd;
+
+			/* count(DISTINCT x): the number of distinct values, not rows */
+			if (list_length(aggref->args) != 1)
+				return NULL;
+			tle = linitial_node(TargetEntry, aggref->args);
+			if (!IsA(tle->expr, Var))
+				return NULL;
+			var = (Var *) tle->expr;
+			examine_variable(subroot, (Node *) var, 0, &vd);
+			nd = get_variable_numdistinct(&vd, &isdefault);
+			ReleaseVariableStats(vd);
+			rows = nd;
+		}
+		else
+		{
+			rows = plan->lefttree ? plan->lefttree->plan_rows : 0.0;
+			if (aggref->args != NIL)
+			{
+				tle = linitial_node(TargetEntry, aggref->args);
+				if (!IsA(tle->expr, Var))
+					return NULL;
+				var = (Var *) tle->expr;
+				rte = subroot->simple_rte_array[var->varno];
+				if (rte == NULL || rte->rtekind != RTE_RELATION)
+					return NULL;
+				stats = SearchSysCache3(STATRELATTINH,
+										ObjectIdGetDatum(rte->relid),
+										Int16GetDatum(var->varattno),
+										BoolGetDatum(false));
+				if (HeapTupleIsValid(stats))
+				{
+					rows *= (1.0 - ((Form_pg_statistic) GETSTRUCT(stats))->stanullfrac);
+					ReleaseSysCache(stats);
+				}
+			}
+		}
+		rows *= filter_sel;
+
+		if (type == INT8OID)
+			value = Int64GetDatum((int64) rows);
+		else if (type == INT4OID)
+			value = Int32GetDatum((int32) rows);
+		else if (type == FLOAT8OID)
+			value = Float8GetDatum(rows);
+		else if (type == NUMERICOID)
+			value = DirectFunctionCall1(float8_numeric, Float8GetDatum(rows));
+		else
+			return NULL;
+
+		get_typlenbyval(type, &typlen, &typbyval);
+		return (Node *) makeConst(type, param->paramtypmod, param->paramcollid,
+								  typlen, value, false, typbyval);
+	}
+
+	/* min/max/avg/sum need a plain column and its histogram */
+	if (aggref->args == NIL)
+		return NULL;
+	tle = linitial_node(TargetEntry, aggref->args);
+	if (!IsA(tle->expr, Var))
+		return NULL;
+	var = (Var *) tle->expr;
+	if (var->varattno <= 0)
+		return NULL;
+
+	subroot = list_nth_node(PlannerInfo, root->glob->subroots, sp->plan_id - 1);
+	rte = subroot->simple_rte_array[var->varno];
+	if (rte == NULL || rte->rtekind != RTE_RELATION)
+		return NULL;
+	stats = SearchSysCache3(STATRELATTINH,
+							ObjectIdGetDatum(rte->relid),
+							Int16GetDatum(var->varattno),
+							BoolGetDatum(false));
+	if (!HeapTupleIsValid(stats))
+		return NULL;
+	if (!get_attstatsslot(&hist, stats, STATISTIC_KIND_HISTOGRAM,
+						  InvalidOid, ATTSTATSSLOT_VALUES) || hist.nvalues < 2)
+	{
+		ReleaseSysCache(stats);
+		return NULL;
+	}
+
+	if (is_min || is_max)
+	{
+		if (type != var->vartype)
+		{
+			free_attstatsslot(&hist);
+			ReleaseSysCache(stats);
+			return NULL;
+		}
+		value = is_min ? hist.values[0] : hist.values[hist.nvalues - 1];
+		get_typlenbyval(type, &typlen, &typbyval);
+		value = datumCopy(value, typbyval, typlen);
+	}
+	else
+	{
+		double		lo,
+					hi,
+					d1,
+					d2,
+					est;
+		double		rows = (plan->lefttree ? plan->lefttree->plan_rows : 1.0) * filter_sel;
+
+		if (!convert_to_scalar(hist.values[0], var->vartype,
+							   var->varcollid, &lo,
+							   hist.values[0], hist.values[0],
+							   var->vartype, &d1, &d2) ||
+			!convert_to_scalar(hist.values[hist.nvalues - 1],
+							   var->vartype, var->varcollid, &hi,
+							   hist.values[hist.nvalues - 1],
+							   hist.values[hist.nvalues - 1],
+							   var->vartype, &d1, &d2))
+		{
+			free_attstatsslot(&hist);
+			ReleaseSysCache(stats);
+			return NULL;
+		}
+		est = (lo + hi) / 2.0;
+		if (is_sum)
+			est *= rows;
+		/* any other (custom) aggregate over the column: midpoint proxy */
+
+		if (type == FLOAT8OID)
+			value = Float8GetDatum(est);
+		else if (type == FLOAT4OID)
+			value = Float4GetDatum((float4) est);
+		else if (type == NUMERICOID)
+			value = DirectFunctionCall1(float8_numeric, Float8GetDatum(est));
+		else if (type == INT8OID)
+			value = Int64GetDatum((int64) est);
+		else if (type == INT4OID)
+			value = Int32GetDatum((int32) est);
+		else
+		{
+			free_attstatsslot(&hist);
+			ReleaseSysCache(stats);
+			return NULL;
+		}
+		get_typlenbyval(type, &typlen, &typbyval);
+	}
+
+	free_attstatsslot(&hist);
+	ReleaseSysCache(stats);
+
+	return (Node *) makeConst(type, param->paramtypmod, param->paramcollid,
+							  typlen, value, false, typbyval);
+	}
+}
+
+
 /*
  * get_restriction_variable
  *		Examine the args of a restriction clause to see if it's of the
@@ -6924,6 +7251,13 @@ get_restriction_variable(PlannerInfo *root, List *args, int varRelid,
 	{
 		*varonleft = true;
 		*other = estimate_expression_value(root, rdata.var);
+		if (IsA(*other, Param))
+		{
+			Node	   *c = estimate_subplan_const(root, (Param *) *other);
+
+			if (c != NULL)
+				*other = c;
+		}
 		/* Assume we need no ReleaseVariableStats(rdata) here */
 		return true;
 	}
@@ -6932,6 +7266,13 @@ get_restriction_variable(PlannerInfo *root, List *args, int varRelid,
 	{
 		*varonleft = false;
 		*other = estimate_expression_value(root, vardata->var);
+		if (IsA(*other, Param))
+		{
+			Node	   *c = estimate_subplan_const(root, (Param *) *other);
+
+			if (c != NULL)
+				*other = c;
+		}
 		/* Assume we need no ReleaseVariableStats(*vardata) here */
 		*vardata = rdata;
 		return true;
