@@ -2474,11 +2474,11 @@ estimate_array_length(PlannerInfo *root, Node *arrayexpr)
 /*
  *		rowcomparesel		- Selectivity of RowCompareExpr Node.
  *
- * We estimate RowCompare selectivity by considering just the first (high
- * order) columns, which makes it equivalent to an ordinary OpExpr.  While
- * this estimate could be refined by considering additional columns, it
- * seems unlikely that we could do a lot better without multi-column
- * statistics.
+ * A row comparison is lexicographic: (a,b,c) < (x,y,z) holds when a < x, or
+ * when a = x and b < y, and so on.  We sum each column's selectivity weighted
+ * by the equality of the columns before it, which is more than the leading
+ * column alone.  Correlated columns still limit it, since the per-column
+ * estimates come from the marginals.
  */
 Selectivity
 rowcomparesel(PlannerInfo *root,
