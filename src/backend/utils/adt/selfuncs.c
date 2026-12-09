@@ -7560,6 +7560,66 @@ examine_simple_variable(PlannerInfo *root, Var *var,
  * convert it to an absolute count, since it would otherwise be misinterpreted
  * relative to the subquery output's row count.
  */
+/*
+ * subquery_grouping_key_is_unique
+ *		True when the subquery's GROUP BY / DISTINCT key is unique in the base
+ *		relation, so the subquery returns the same rows as the base.
+ *
+ * A key column whose distinct count reaches the relation's row count makes
+ * every key combination unique.  The signal is conservative: a default
+ * estimate is not trusted, and a join above a single base relation is left
+ * alone.
+ */
+static bool
+subquery_grouping_key_is_unique(PlannerInfo *subroot, Var *var)
+{
+	Query	   *query = subroot->parse;
+	List	   *grouping;
+	RelOptInfo *baserel;
+	Index		relid;
+	ListCell   *lc;
+
+	if (query->groupClause != NIL)
+		grouping = query->groupClause;
+	else if (query->distinctClause != NIL)
+		grouping = query->distinctClause;
+	else
+		return false;
+
+	if (bms_membership(subroot->all_baserels) != BMS_SINGLETON)
+		return false;
+	relid = bms_singleton_member(subroot->all_baserels);
+	if (var->varno != relid)
+		return false;
+	baserel = find_base_rel(subroot, relid);
+	if (baserel->tuples <= 0)
+		return false;
+
+	foreach(lc, grouping)
+	{
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+		TargetEntry *tle = get_sortgroupclause_tle(sgc, query->targetList);
+		Var		   *keyvar;
+		VariableStatData vd;
+		bool		isdefault;
+		double		nd;
+
+		if (tle == NULL || !IsA(tle->expr, Var))
+			continue;
+		keyvar = (Var *) tle->expr;
+		if (keyvar->varno != relid || keyvar->varattno <= 0)
+			continue;
+
+		examine_variable(subroot, (Node *) keyvar, 0, &vd);
+		nd = get_variable_numdistinct(&vd, &isdefault);
+		ReleaseVariableStats(vd);
+		if (!isdefault && nd >= baserel->tuples)
+			return true;
+	}
+
+	return false;
+}
+
 static void
 adjust_statstuple_for_grouping(PlannerInfo *subroot, Var *var,
 							   VariableStatData *vardata)
@@ -7568,6 +7628,15 @@ adjust_statstuple_for_grouping(PlannerInfo *subroot, Var *var,
 	Form_pg_statistic stats;
 
 	if (!HeapTupleIsValid(vardata->statsTuple))
+		return;
+
+	/*
+	 * If the grouping/distinct key is unique in the base relation, the
+	 * subquery returns the base rows unchanged.  Keep the base statistics;
+	 * zeroing them here would make a nullable boolean's NOT fall back to a
+	 * 50-50 split.
+	 */
+	if (subquery_grouping_key_is_unique(subroot, var))
 		return;
 
 	copy = heap_copytuple(vardata->statsTuple);
