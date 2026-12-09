@@ -604,7 +604,11 @@ find_subplan_for_param(PlannerInfo *root, int paramid)
 {
 	ListCell   *lc;
 
-	if (paramid <= 0)
+	/*
+	 * PARAM_EXEC ids are zero-based: generate_new_exec_param() assigns
+	 * list_length(paramExecTypes), so the first subplan output is id 0.
+	 */
+	if (paramid < 0)
 		return NULL;
 
 	foreach(lc, root->glob->subplan_nodes)
