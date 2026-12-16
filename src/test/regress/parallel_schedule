@@ -156,6 +156,9 @@ test: sort_cost
 # toggles a GUC and creates a sequence
 test: subplan_cache
 
+# loose (skip) index scans
+test: skipscan
+
 # run tablespace test at the end because it drops the tablespace created during
 # setup that other tests may use.
 test: tablespace
