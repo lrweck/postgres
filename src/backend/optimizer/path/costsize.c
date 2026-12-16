@@ -4829,9 +4829,10 @@ initial_cost_hashjoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 										   outer_path->pathtarget->width);
 		double		innerpages = page_size(inner_path_rows,
 										   inner_path->pathtarget->width);
+		double		spilled = (double) (numbatches - 1) / numbatches;
 
-		startup_cost += COST_TEMP_PAGE * innerpages;
-		run_cost += COST_TEMP_PAGE * (innerpages + 2 * outerpages);
+		startup_cost += COST_TEMP_PAGE * innerpages * spilled;
+		run_cost += COST_TEMP_PAGE * (innerpages + 2 * outerpages) * spilled;
 	}
 
 	/* CPU costs left for later */
