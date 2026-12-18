@@ -237,15 +237,16 @@ ANALYZE not_nullable_dist;
 SELECT explain_mask_costs($$
 SELECT * FROM (SELECT DISTINCT a, u FROM not_nullable_dist) s WHERE NOT a;$$,
 true, true, false, true);
-                                       explain_mask_costs                                       
-------------------------------------------------------------------------------------------------
- HashAggregate  (cost=N..N rows=200 width=N) (actual rows=200.00 loops=1)
-   Group Key: not_nullable_dist.a, not_nullable_dist.u
-   Batches: 1  Memory Usage: 40kB
-   ->  Seq Scan on not_nullable_dist  (cost=N..N rows=200 width=N) (actual rows=200.00 loops=1)
-         Filter: (NOT a)
-         Rows Removed by Filter: 9800
-(6 rows)
+                                          explain_mask_costs                                          
+------------------------------------------------------------------------------------------------------
+ Unique  (cost=N..N rows=200 width=N) (actual rows=200.00 loops=1)
+   ->  Sort  (cost=N..N rows=200 width=N) (actual rows=200.00 loops=1)
+         Sort Key: not_nullable_dist.a, not_nullable_dist.u
+         Sort Method: quicksort  Memory: 29kB
+         ->  Seq Scan on not_nullable_dist  (cost=N..N rows=200 width=N) (actual rows=200.00 loops=1)
+               Filter: (NOT a)
+               Rows Removed by Filter: 9800
+(7 rows)
 
 DROP TABLE not_nullable_dist;
 DROP FUNCTION explain_mask_costs(text, bool, bool, bool, bool);

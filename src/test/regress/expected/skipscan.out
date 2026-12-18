@@ -96,6 +96,16 @@ EXPLAIN (COSTS OFF) SELECT a, max(b) FROM skipscan_t GROUP BY a;
    Skip Atts: 1 (walk)
 (4 rows)
 
+-- aggregate before grouping column must still label the grouping col
+EXPLAIN (COSTS OFF) SELECT min(b), a FROM skipscan_t GROUP BY a;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ GroupAggregate
+   Group Key: a
+   ->  Index Only Scan using skipscan_t_ab_idx on skipscan_t
+   Skip Atts: 1 (walk)
+(4 rows)
+
 EXPLAIN (COSTS OFF) SELECT a, count(*) FROM skipscan_t GROUP BY a;
           QUERY PLAN          
 ------------------------------
@@ -232,17 +242,18 @@ EXPLAIN (COSTS OFF)
   SELECT DISTINCT a FROM skipscan_t
    WHERE NOT EXISTS (SELECT 1 FROM skipscan_s
                      WHERE skipscan_s.a = skipscan_t.a);
-                               QUERY PLAN                               
-------------------------------------------------------------------------
- HashAggregate
-   Group Key: skipscan_t.a
-   ->  Hash Anti Join
-         Hash Cond: (skipscan_t.a = skipscan_s.a)
-         ->  Index Only Scan using skipscan_t_ab_desc_idx on skipscan_t
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Unique
+   ->  Sort
+         Sort Key: skipscan_t.a
+         ->  Hash Anti Join
+               Hash Cond: (skipscan_t.a = skipscan_s.a)
+               ->  Index Only Scan using skipscan_t_ab_desc_idx on skipscan_t
    Skip Atts: 1 (walk)
-         ->  Hash
-               ->  Seq Scan on skipscan_s
-(8 rows)
+               ->  Hash
+                     ->  Seq Scan on skipscan_s
+(9 rows)
 
 -- These need the rows the loose scan drops, so they must not use it.
 EXPLAIN (COSTS OFF)
@@ -251,32 +262,26 @@ EXPLAIN (COSTS OFF)
                                QUERY PLAN                               
 ------------------------------------------------------------------------
  Unique
-   ->  Merge Join
-         Merge Cond: (skipscan_t.a = skipscan_s.a)
+   ->  Nested Loop
+         ->  Unique
+               ->  Index Only Scan using skipscan_s_a_idx on skipscan_s
          ->  Index Only Scan using skipscan_t_ab_desc_idx on skipscan_t
-         ->  Sort
-               Sort Key: skipscan_s.a
-               ->  HashAggregate
-                     Group Key: skipscan_s.a
-                     ->  Seq Scan on skipscan_s
-(9 rows)
+               Index Cond: (a = skipscan_s.a)
+(6 rows)
 
 EXPLAIN (COSTS OFF)
   SELECT DISTINCT skipscan_t FROM skipscan_t
    WHERE a IN (SELECT a FROM skipscan_s);
-                            QUERY PLAN                             
--------------------------------------------------------------------
+                    QUERY PLAN                    
+--------------------------------------------------
  HashAggregate
    Group Key: skipscan_t.*
-   ->  Merge Join
-         Merge Cond: (skipscan_t.a = skipscan_s.a)
-         ->  Index Scan using skipscan_t_ab_desc_idx on skipscan_t
-         ->  Sort
-               Sort Key: skipscan_s.a
-               ->  HashAggregate
-                     Group Key: skipscan_s.a
-                     ->  Seq Scan on skipscan_s
-(10 rows)
+   ->  Hash Semi Join
+         Hash Cond: (skipscan_t.a = skipscan_s.a)
+         ->  Seq Scan on skipscan_t
+         ->  Hash
+               ->  Seq Scan on skipscan_s
+(7 rows)
 
 -- results
 SELECT count(*) FROM (SELECT DISTINCT a FROM skipscan_t

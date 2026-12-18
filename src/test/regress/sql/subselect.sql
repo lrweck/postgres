@@ -1832,3 +1832,109 @@ SELECT * FROM not_null_text_tab
 WHERE t NOT IN (SELECT id FROM not_null_tab);
 
 ROLLBACK;
+
+--
+-- Correlated scalar aggregate subqueries are decorrelated into joins
+--
+CREATE TEMP TABLE corr_outer (k int, v int);
+CREATE TEMP TABLE corr_inner (k int, x int);
+INSERT INTO corr_outer VALUES (1, 10), (2, 20), (3, 30), (4, 40), (NULL, 50);
+INSERT INTO corr_inner VALUES (1, 5), (1, 15), (2, 7), (2, NULL), (NULL, 99), (3, 30);
+ANALYZE corr_outer;
+ANALYZE corr_inner;
+
+EXPLAIN (COSTS OFF)
+SELECT o.k, (SELECT min(x) FROM corr_inner i WHERE i.k = o.k) FROM corr_outer o;
+
+-- min/max/sum/avg/count, including empty groups and NULL keys
+SELECT o.v, o.k,
+       (SELECT min(x) FROM corr_inner i WHERE i.k = o.k) AS mn,
+       (SELECT max(x) FROM corr_inner i WHERE i.k = o.k) AS mx,
+       (SELECT sum(x) FROM corr_inner i WHERE i.k = o.k) AS sm,
+       (SELECT avg(x) FROM corr_inner i WHERE i.k = o.k) AS av,
+       (SELECT count(*) FROM corr_inner i WHERE i.k = o.k) AS cstar,
+       (SELECT count(x) FROM corr_inner i WHERE i.k = o.k) AS cexpr
+FROM corr_outer o ORDER BY o.v NULLS LAST, o.k;
+
+-- multiple sublinks, a local filter, and a repeated correlation key
+SELECT o.k,
+       (SELECT sum(x) FROM corr_inner i WHERE i.k = o.k AND i.x > 6) AS s,
+       (SELECT min(x) FROM corr_inner i WHERE i.k = o.k AND i.k = o.k) AS m,
+       (SELECT count(*) FROM corr_inner i WHERE i.k = o.k) AS c
+FROM corr_outer o ORDER BY o.v NULLS LAST, o.k;
+
+-- unsupported shapes keep their SubPlan and results
+SELECT o.k, (SELECT min(x) FROM corr_inner i WHERE i.k = o.k GROUP BY i.k) AS m
+FROM corr_outer o ORDER BY o.v NULLS LAST, o.k;
+SELECT o.k, (SELECT count(DISTINCT x) FROM corr_inner i WHERE i.k = o.k) AS c
+FROM corr_outer o ORDER BY o.v NULLS LAST, o.k;
+SELECT o.k, (SELECT sum(x) FILTER (WHERE x > 6) FROM corr_inner i WHERE i.k = o.k) AS s
+FROM corr_outer o ORDER BY o.v NULLS LAST, o.k;
+SELECT o.k, (SELECT min(x) FROM corr_inner i WHERE i.k < o.k) AS m
+FROM corr_outer o WHERE o.k IS NOT NULL ORDER BY o.k;
+
+-- two correlation keys
+CREATE TEMP TABLE corr_outer2 (k int, j int, v int);
+CREATE TEMP TABLE corr_inner2 (k int, j int, x int);
+INSERT INTO corr_outer2 VALUES (1, 1, 10), (1, 2, 20), (2, 2, 30), (3, 1, 40);
+INSERT INTO corr_inner2 VALUES (1, 1, 5), (1, 1, 15), (1, 2, 7), (2, 2, 8), (3, 1, 30);
+EXPLAIN (COSTS OFF)
+SELECT o.k, o.j, (SELECT sum(x) FROM corr_inner2 i WHERE i.k = o.k AND i.j = o.j)
+FROM corr_outer2 o;
+SELECT o.k, o.j, (SELECT sum(x) FROM corr_inner2 i WHERE i.k = o.k AND i.j = o.j) AS s
+FROM corr_outer2 o ORDER BY o.v;
+
+-- sublinks inside OR, CASE and COALESCE
+SELECT o.k FROM corr_outer o
+WHERE o.v = 10 OR o.v = (SELECT min(x) FROM corr_inner i WHERE i.k = o.k)
+ORDER BY o.k NULLS LAST;
+SELECT o.k,
+       CASE WHEN (SELECT count(*) FROM corr_inner i WHERE i.k = o.k) > 0
+            THEN 1 ELSE 0 END AS c,
+       COALESCE((SELECT min(x) FROM corr_inner i WHERE i.k = o.k), -1) AS m
+FROM corr_outer o ORDER BY o.v NULLS LAST, o.k;
+
+-- count(*) is zero when no inner row matches
+EXPLAIN (COSTS OFF)
+SELECT o.k FROM corr_outer o
+WHERE (SELECT count(*) FROM corr_inner i WHERE i.k = o.k) = 0;
+SELECT o.k FROM corr_outer o
+WHERE (SELECT count(*) FROM corr_inner i WHERE i.k = o.k) = 0
+ORDER BY o.k NULLS LAST;
+
+-- a pull-up-able subquery in FROM is processed by pull_up_simple_subquery too
+EXPLAIN (COSTS OFF)
+SELECT s.k, s.m FROM (
+  SELECT o.k, (SELECT min(x) FROM corr_inner i WHERE i.k = o.k) AS m
+  FROM corr_outer o) s;
+SELECT s.k, s.m FROM (
+  SELECT o.k, (SELECT min(x) FROM corr_inner i WHERE i.k = o.k) AS m
+  FROM corr_outer o) s ORDER BY s.k NULLS LAST, s.m;
+
+-- references to an outer CTE remain valid after moving the subquery to an RTE
+EXPLAIN (COSTS OFF)
+WITH c AS MATERIALIZED (SELECT * FROM corr_inner)
+SELECT o.k, (SELECT min(x) FROM c WHERE c.k = o.k) FROM corr_outer o;
+
+-- outer grouping is left as a SubPlan but keeps the same result
+SELECT o.k, (SELECT min(x) FROM corr_inner i WHERE i.k = o.k) AS m
+FROM corr_outer o WHERE o.k IS NOT NULL GROUP BY o.k ORDER BY o.k;
+
+DROP TABLE corr_outer, corr_inner, corr_outer2, corr_inner2;
+
+-- Cost-based choice: keep the correlated SubPlan when the indexed
+-- per-key lookup is estimated to be cheaper than the grouped join
+CREATE TEMP TABLE corr_cost_outer (k int);
+CREATE TEMP TABLE corr_cost_inner (k int, x int);
+INSERT INTO corr_cost_outer VALUES (1);
+INSERT INTO corr_cost_inner
+  SELECT g % 100, g FROM generate_series(1, 10000) g;
+CREATE INDEX corr_cost_inner_kx_idx ON corr_cost_inner (k, x);
+ANALYZE corr_cost_outer;
+ANALYZE corr_cost_inner;
+EXPLAIN (COSTS OFF)
+SELECT o.k, (SELECT min(x) FROM corr_cost_inner i WHERE i.k = o.k)
+FROM corr_cost_outer o;
+SELECT o.k, (SELECT min(x) FROM corr_cost_inner i WHERE i.k = o.k) AS m
+FROM corr_cost_outer o;
+DROP TABLE corr_cost_outer, corr_cost_inner;
