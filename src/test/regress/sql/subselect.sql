@@ -1921,3 +1921,20 @@ SELECT o.k, (SELECT min(x) FROM corr_inner i WHERE i.k = o.k) AS m
 FROM corr_outer o WHERE o.k IS NOT NULL GROUP BY o.k ORDER BY o.k;
 
 DROP TABLE corr_outer, corr_inner, corr_outer2, corr_inner2;
+
+-- Cost-based choice: keep the correlated SubPlan when the indexed
+-- per-key lookup is estimated to be cheaper than the grouped join
+CREATE TEMP TABLE corr_cost_outer (k int);
+CREATE TEMP TABLE corr_cost_inner (k int, x int);
+INSERT INTO corr_cost_outer VALUES (1);
+INSERT INTO corr_cost_inner
+  SELECT g % 100, g FROM generate_series(1, 10000) g;
+CREATE INDEX corr_cost_inner_kx_idx ON corr_cost_inner (k, x);
+ANALYZE corr_cost_outer;
+ANALYZE corr_cost_inner;
+EXPLAIN (COSTS OFF)
+SELECT o.k, (SELECT min(x) FROM corr_cost_inner i WHERE i.k = o.k)
+FROM corr_cost_outer o;
+SELECT o.k, (SELECT min(x) FROM corr_cost_inner i WHERE i.k = o.k) AS m
+FROM corr_cost_outer o;
+DROP TABLE corr_cost_outer, corr_cost_inner;

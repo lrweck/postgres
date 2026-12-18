@@ -783,11 +783,13 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
  * best Path and pass it through createplan.c to produce a finished Plan.
  *--------------------
  */
-PlannerInfo *
-subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
-				 PlannerInfo *parent_root, PlannerInfo *alternative_root,
-				 bool hasRecursion, double tuple_fraction,
-				 SetOperationStmt *setops)
+static PlannerInfo *
+subquery_planner_internal(PlannerGlobal *glob, Query *parse, char *plan_name,
+						  PlannerInfo *parent_root,
+						  PlannerInfo *alternative_root,
+						  bool hasRecursion, double tuple_fraction,
+						  SetOperationStmt *setops,
+						  bool allow_scalar_aggregate_decorrelation)
 {
 	PlannerInfo *root;
 	List	   *newWithCheckOptions;
@@ -837,6 +839,9 @@ subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
 	root->qual_security_level = 0;
 	root->hasPseudoConstantQuals = false;
 	root->hasAlternativeSubPlans = false;
+	root->allow_scalar_aggregate_decorrelation =
+		allow_scalar_aggregate_decorrelation;
+	root->used_scalar_aggregate_decorrelation = false;
 	root->placeholdersFrozen = false;
 	root->hasRecursion = hasRecursion;
 	root->assumeReplanning = false;
@@ -892,7 +897,8 @@ subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
 	if (parse->hasSubLinks)
 	{
 		pull_up_sublinks(root);
-		pull_up_scalar_aggregate_sublinks(root);
+		if (pull_up_scalar_aggregate_sublinks(root))
+			root->used_scalar_aggregate_decorrelation = true;
 	}
 
 	/*
@@ -1400,6 +1406,283 @@ subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
 
 	return root;
 }
+
+
+/*
+ * Snapshot of PlannerGlobal state that can change while planning one query
+ * level.  We use it to plan both the decorrelated and the non-decorrelated
+ * form of a query and keep the cheaper one.
+ */
+typedef struct PlannerGlobalSnapshot
+{
+	List	   *subplans;
+	List	   *subpaths;
+	List	   *subroots;
+	List	   *subplan_nodes;
+	List	   *subplanNames;
+	Bitmapset  *rewindPlanIDs;
+	List	   *finalrtable;
+	Bitmapset  *allRelids;
+	Bitmapset  *prunableRelids;
+	List	   *finalrteperminfos;
+	List	   *subrtinfos;
+	List	   *finalrowmarks;
+	List	   *resultRelations;
+	List	   *appendRelations;
+	List	   *partPruneInfos;
+	List	   *relationOids;
+	List	   *invalItems;
+	List	   *paramExecTypes;
+	List	   *elidedNodes;
+	PartitionDirectory partition_directory;
+	struct HTAB *rel_notnullatts_hash;
+	void	  **extension_state;
+	int			extension_state_allocated;
+	Index		lastPHId;
+	Index		lastRowMarkId;
+	int			lastPlanNodeId;
+	bool		transientPlan;
+	bool		dependsOnRole;
+	bool		parallelModeOK;
+	bool		parallelModeNeeded;
+	char		maxParallelHazard;
+	uint64		default_pgs_mask;
+} PlannerGlobalSnapshot;
+
+typedef struct PlannerPlanParamsSnapshot
+{
+	PlannerInfo *root;
+	List	   *plan_params;
+} PlannerPlanParamsSnapshot;
+
+static void
+snapshot_planner_global(PlannerGlobal *glob, PlannerGlobalSnapshot *snap)
+{
+	snap->subplans = list_copy(glob->subplans);
+	snap->subpaths = list_copy(glob->subpaths);
+	snap->subroots = list_copy(glob->subroots);
+	snap->subplan_nodes = list_copy(glob->subplan_nodes);
+	snap->subplanNames = list_copy(glob->subplanNames);
+	snap->rewindPlanIDs = bms_copy(glob->rewindPlanIDs);
+	snap->finalrtable = list_copy(glob->finalrtable);
+	snap->allRelids = bms_copy(glob->allRelids);
+	snap->prunableRelids = bms_copy(glob->prunableRelids);
+	snap->finalrteperminfos = list_copy(glob->finalrteperminfos);
+	snap->subrtinfos = list_copy(glob->subrtinfos);
+	snap->finalrowmarks = list_copy(glob->finalrowmarks);
+	snap->resultRelations = list_copy(glob->resultRelations);
+	snap->appendRelations = list_copy(glob->appendRelations);
+	snap->partPruneInfos = list_copy(glob->partPruneInfos);
+	snap->relationOids = list_copy(glob->relationOids);
+	snap->invalItems = list_copy(glob->invalItems);
+	snap->paramExecTypes = list_copy(glob->paramExecTypes);
+	snap->elidedNodes = list_copy(glob->elidedNodes);
+	snap->partition_directory = glob->partition_directory;
+	snap->rel_notnullatts_hash = glob->rel_notnullatts_hash;
+	snap->extension_state = glob->extension_state;
+	snap->extension_state_allocated = glob->extension_state_allocated;
+	snap->lastPHId = glob->lastPHId;
+	snap->lastRowMarkId = glob->lastRowMarkId;
+	snap->lastPlanNodeId = glob->lastPlanNodeId;
+	snap->transientPlan = glob->transientPlan;
+	snap->dependsOnRole = glob->dependsOnRole;
+	snap->parallelModeOK = glob->parallelModeOK;
+	snap->parallelModeNeeded = glob->parallelModeNeeded;
+	snap->maxParallelHazard = glob->maxParallelHazard;
+	snap->default_pgs_mask = glob->default_pgs_mask;
+}
+
+static void
+restore_planner_global(PlannerGlobal *glob, const PlannerGlobalSnapshot *snap)
+{
+	glob->subplans = list_copy(snap->subplans);
+	glob->subpaths = list_copy(snap->subpaths);
+	glob->subroots = list_copy(snap->subroots);
+	glob->subplan_nodes = list_copy(snap->subplan_nodes);
+	glob->subplanNames = list_copy(snap->subplanNames);
+	glob->rewindPlanIDs = bms_copy(snap->rewindPlanIDs);
+	glob->finalrtable = list_copy(snap->finalrtable);
+	glob->allRelids = bms_copy(snap->allRelids);
+	glob->prunableRelids = bms_copy(snap->prunableRelids);
+	glob->finalrteperminfos = list_copy(snap->finalrteperminfos);
+	glob->subrtinfos = list_copy(snap->subrtinfos);
+	glob->finalrowmarks = list_copy(snap->finalrowmarks);
+	glob->resultRelations = list_copy(snap->resultRelations);
+	glob->appendRelations = list_copy(snap->appendRelations);
+	glob->partPruneInfos = list_copy(snap->partPruneInfos);
+	glob->relationOids = list_copy(snap->relationOids);
+	glob->invalItems = list_copy(snap->invalItems);
+	glob->paramExecTypes = list_copy(snap->paramExecTypes);
+	glob->elidedNodes = list_copy(snap->elidedNodes);
+	glob->partition_directory = snap->partition_directory;
+	glob->rel_notnullatts_hash = snap->rel_notnullatts_hash;
+	glob->extension_state = snap->extension_state;
+	glob->extension_state_allocated = snap->extension_state_allocated;
+	glob->lastPHId = snap->lastPHId;
+	glob->lastRowMarkId = snap->lastRowMarkId;
+	glob->lastPlanNodeId = snap->lastPlanNodeId;
+	glob->transientPlan = snap->transientPlan;
+	glob->dependsOnRole = snap->dependsOnRole;
+	glob->parallelModeOK = snap->parallelModeOK;
+	glob->parallelModeNeeded = snap->parallelModeNeeded;
+	glob->maxParallelHazard = snap->maxParallelHazard;
+	glob->default_pgs_mask = snap->default_pgs_mask;
+}
+
+static List *
+snapshot_parent_plan_params(PlannerInfo *parent_root)
+{
+	List	   *states = NIL;
+	PlannerInfo *proot;
+
+	for (proot = parent_root; proot != NULL; proot = proot->parent_root)
+	{
+		PlannerPlanParamsSnapshot *snap;
+
+		snap = palloc_object(PlannerPlanParamsSnapshot);
+		snap->root = proot;
+		snap->plan_params = list_copy(proot->plan_params);
+		states = lappend(states, snap);
+	}
+	return states;
+}
+
+static void
+restore_parent_plan_params(List *states)
+{
+	ListCell   *lc;
+
+	foreach(lc, states)
+	{
+		PlannerPlanParamsSnapshot *snap =
+			(PlannerPlanParamsSnapshot *) lfirst(lc);
+
+		snap->root->plan_params = list_copy(snap->plan_params);
+	}
+}
+
+/*
+ * Quick check for a potential decorrelation target in this query tree.  This
+ * is only used to decide whether we must preserve an unmodified copy of the
+ * query for the non-decorrelated alternative plan; false positives are fine,
+ * false negatives are not.
+ */
+static bool
+decorrelatable_sublink_walker(Node *node, void *context)
+{
+	bool	   *found = (bool *) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		SubLink    *sublink = (SubLink *) node;
+
+		if (sublink->subLinkType == EXPR_SUBLINK &&
+			IsA(sublink->subselect, Query) &&
+			((Query *) sublink->subselect)->hasAggs)
+		{
+			*found = true;
+			return true;
+		}
+		return expression_tree_walker(node, decorrelatable_sublink_walker,
+									  context);
+	}
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node,
+								 decorrelatable_sublink_walker, context, 0);
+	return expression_tree_walker(node, decorrelatable_sublink_walker, context);
+}
+
+static bool
+query_may_decorrelate_scalar_aggregate(Query *parse)
+{
+	bool		found = false;
+
+	if (parse->hasSubLinks)
+		(void) query_tree_walker(parse, decorrelatable_sublink_walker,
+								 &found, 0);
+	return found;
+}
+
+/*
+ * subquery_planner
+ *		Plan a query, considering both its decorrelated and non-decorrelated
+ *		forms when scalar aggregate sublink decorrelation applies and keeping
+ *		the one with the cheaper final path.
+ *
+ * Snapshotting PlannerGlobal and ancestor plan_params is necessary because
+ * planning either alternative allocates PARAM_EXEC slots, subplans, and
+ * dependencies that must not leak into the chosen plan's state.
+ */
+PlannerInfo *
+subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
+				 PlannerInfo *parent_root, PlannerInfo *alternative_root,
+				 bool hasRecursion, double tuple_fraction,
+				 SetOperationStmt *setops)
+{
+	bool		may_decorrelate;
+	Query	   *parse_baseline = NULL;
+	PlannerGlobalSnapshot snap_before;
+	PlannerGlobalSnapshot snap_decorr;
+	List	   *parents_before = NIL;
+	List	   *parents_decorr = NIL;
+	PlannerInfo *root_decorr;
+
+	may_decorrelate = query_may_decorrelate_scalar_aggregate(parse);
+	if (may_decorrelate)
+	{
+		parse_baseline = copyObject(parse);
+		snapshot_planner_global(glob, &snap_before);
+		parents_before = snapshot_parent_plan_params(parent_root);
+	}
+
+	root_decorr = subquery_planner_internal(glob, parse, plan_name,
+											parent_root, alternative_root,
+											hasRecursion, tuple_fraction,
+											setops, true);
+
+	if (!may_decorrelate ||
+		!root_decorr->used_scalar_aggregate_decorrelation)
+		return root_decorr;
+
+	/* Save the decorrelated state, then plan the non-decorrelated form. */
+	snapshot_planner_global(glob, &snap_decorr);
+	parents_decorr = snapshot_parent_plan_params(parent_root);
+	restore_planner_global(glob, &snap_before);
+	restore_parent_plan_params(parents_before);
+
+	{
+		PlannerInfo *root_baseline;
+		RelOptInfo *final_decorr;
+		RelOptInfo *final_baseline;
+		Path	   *path_decorr;
+		Path	   *path_baseline;
+
+		root_baseline = subquery_planner_internal(glob, parse_baseline,
+												  plan_name, parent_root,
+												  alternative_root,
+												  hasRecursion, tuple_fraction,
+												  setops, false);
+
+		final_decorr = fetch_upper_rel(root_decorr, UPPERREL_FINAL, NULL);
+		final_baseline = fetch_upper_rel(root_baseline, UPPERREL_FINAL, NULL);
+		path_decorr = get_cheapest_fractional_path(final_decorr,
+												   tuple_fraction);
+		path_baseline = get_cheapest_fractional_path(final_baseline,
+													 tuple_fraction);
+
+		if (compare_path_costs(path_decorr, path_baseline,
+							   TOTAL_COST) <= 0)
+		{
+			restore_planner_global(glob, &snap_decorr);
+			restore_parent_plan_params(parents_decorr);
+			return root_decorr;
+		}
+		return root_baseline;
+	}
+}
+
 
 /*
  * preprocess_expression

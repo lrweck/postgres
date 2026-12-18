@@ -641,6 +641,10 @@ struct PlannerInfo
 	bool		hasPseudoConstantQuals;
 	/* true if we've made any of those */
 	bool		hasAlternativeSubPlans;
+	/* true if this planning pass may decorrelate scalar aggregate sublinks */
+	bool		allow_scalar_aggregate_decorrelation;
+	/* true if this planning pass actually decorrelated a sublink */
+	bool		used_scalar_aggregate_decorrelation;
 	/* true once we're no longer allowed to add PlaceHolderInfos */
 	bool		placeholdersFrozen;
 	/* true if planning a recursive WITH item */

@@ -730,20 +730,22 @@ pull_up_sublinks(PlannerInfo *root)
  * is wrapped around the existing jointree; original WHERE quals stay in a
  * top-level FromExpr above the new joins.
  */
-void
+bool
 pull_up_scalar_aggregate_sublinks(PlannerInfo *root)
 {
 	Query	   *parse = root->parse;
 	scalar_sublink_context context;
 	ListCell   *lc;
 
+	if (!root->allow_scalar_aggregate_decorrelation)
+		return false;
 	if (!parse->hasSubLinks || parse->commandType != CMD_SELECT ||
 		parse->setOperations ||
 		parse->hasAggs || parse->groupClause || parse->groupingSets ||
 		parse->havingQual || parse->hasWindowFuncs || parse->hasTargetSRFs ||
 		parse->hasForUpdate || parse->rowMarks != NIL ||
 		parse->hasRowSecurity)
-		return;
+		return false;
 
 	context.root = root;
 	context.newjoins = NIL;
@@ -773,7 +775,9 @@ pull_up_scalar_aggregate_sublinks(PlannerInfo *root)
 			base = (Node *) j;
 		}
 		parse->jointree = makeFromExpr(list_make1(base), oldquals);
+		return true;
 	}
+	return false;
 }
 
 static Node *
@@ -1583,6 +1587,9 @@ pull_up_simple_subquery(PlannerInfo *root, Node *jtnode, RangeTblEntry *rte,
 	subroot->assumeReplanning = false;
 	subroot->wt_param_id = -1;
 	subroot->non_recursive_path = NULL;
+	subroot->allow_scalar_aggregate_decorrelation =
+		root->allow_scalar_aggregate_decorrelation;
+	subroot->used_scalar_aggregate_decorrelation = false;
 	/* We don't currently need a top JoinDomain for the subroot */
 
 	/* No CTEs to worry about */
@@ -1611,7 +1618,8 @@ pull_up_simple_subquery(PlannerInfo *root, Node *jtnode, RangeTblEntry *rte,
 	if (subquery->hasSubLinks)
 	{
 		pull_up_sublinks(subroot);
-		pull_up_scalar_aggregate_sublinks(subroot);
+		if (pull_up_scalar_aggregate_sublinks(subroot))
+			subroot->used_scalar_aggregate_decorrelation = true;
 	}
 
 	/*
@@ -1664,6 +1672,8 @@ pull_up_simple_subquery(PlannerInfo *root, Node *jtnode, RangeTblEntry *rte,
 		(containing_appendrel == NULL || is_safe_append_member(subquery)))
 	{
 		/* good to go */
+		if (subroot->used_scalar_aggregate_decorrelation)
+			root->used_scalar_aggregate_decorrelation = true;
 	}
 	else
 	{
