@@ -96,6 +96,16 @@ EXPLAIN (COSTS OFF) SELECT a, max(b) FROM skipscan_t GROUP BY a;
    Skip Atts: 1 (walk)
 (4 rows)
 
+-- aggregate before grouping column must still label the grouping col
+EXPLAIN (COSTS OFF) SELECT min(b), a FROM skipscan_t GROUP BY a;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ GroupAggregate
+   Group Key: a
+   ->  Index Only Scan using skipscan_t_ab_idx on skipscan_t
+   Skip Atts: 1 (walk)
+(4 rows)
+
 EXPLAIN (COSTS OFF) SELECT a, count(*) FROM skipscan_t GROUP BY a;
           QUERY PLAN          
 ------------------------------

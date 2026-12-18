@@ -110,6 +110,15 @@ typedef struct reduce_outer_joins_partial_state
 static Query *expand_virtual_generated_columns(PlannerInfo *root, Query *parse,
 											   RangeTblEntry *rte, int rt_index,
 											   Relation relation);
+typedef struct scalar_sublink_context
+{
+	PlannerInfo *root;
+	List	   *newjoins;
+} scalar_sublink_context;
+
+static Node *pull_up_scalar_aggregate_mutator(Node *node,
+											  scalar_sublink_context *context);
+
 static Node *pull_up_sublinks_jointree_recurse(PlannerInfo *root, Node *jtnode,
 											   Relids *relids);
 static Node *pull_up_sublinks_qual_recurse(PlannerInfo *root, Node *node,
@@ -706,6 +715,90 @@ pull_up_sublinks(PlannerInfo *root)
 		root->parse->jointree = (FromExpr *) jtnode;
 	else
 		root->parse->jointree = makeFromExpr(list_make1(jtnode), NULL);
+}
+
+/*
+ * pull_up_scalar_aggregate_sublinks
+ *		Turn correlated scalar aggregate SubLinks in top-level expressions
+ *		into LEFT JOINs with grouped subqueries.
+ *
+ * This runs in the same preprocessing stage as pull_up_sublinks(), after it
+ * and before pull_up_subqueries()/preprocess_expression().  Only queries
+ * whose outer expressions are evaluated above the entire jointree are
+ * considered (plain SELECT without outer grouping/windows/rowmarks).  The
+ * grouped subquery RTE is added to the query's rangetable and each new join
+ * is wrapped around the existing jointree; original WHERE quals stay in a
+ * top-level FromExpr above the new joins.
+ */
+void
+pull_up_scalar_aggregate_sublinks(PlannerInfo *root)
+{
+	Query	   *parse = root->parse;
+	scalar_sublink_context context;
+	ListCell   *lc;
+
+	if (!parse->hasSubLinks || parse->commandType != CMD_SELECT ||
+		parse->setOperations ||
+		parse->hasAggs || parse->groupClause || parse->groupingSets ||
+		parse->havingQual || parse->hasWindowFuncs || parse->hasTargetSRFs ||
+		parse->hasForUpdate || parse->rowMarks != NIL ||
+		parse->hasRowSecurity)
+		return;
+
+	context.root = root;
+	context.newjoins = NIL;
+
+	foreach(lc, parse->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		tle->expr = (Expr *) pull_up_scalar_aggregate_mutator((Node *) tle->expr,
+															 &context);
+	}
+	parse->jointree->quals = pull_up_scalar_aggregate_mutator(parse->jointree->quals,
+															 &context);
+
+	if (context.newjoins != NIL)
+	{
+		FromExpr   *oldroot = parse->jointree;
+		Node	   *base = (Node *) oldroot;
+		Node	   *oldquals = oldroot->quals;
+
+		oldroot->quals = NULL;
+		foreach(lc, context.newjoins)
+		{
+			JoinExpr   *j = lfirst_node(JoinExpr, lc);
+
+			j->larg = base;
+			base = (Node *) j;
+		}
+		parse->jointree = makeFromExpr(list_make1(base), oldquals);
+	}
+}
+
+static Node *
+pull_up_scalar_aggregate_mutator(Node *node, scalar_sublink_context *context)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, SubLink))
+	{
+		SubLink    *sublink = (SubLink *) node;
+		Node	   *replacement = NULL;
+		JoinExpr   *join;
+
+		join = convert_scalar_aggregate_sublink_to_join(context->root,
+														sublink,
+														&replacement);
+		if (join != NULL)
+		{
+			context->newjoins = lappend(context->newjoins, join);
+			return replacement;
+		}
+		return node;
+	}
+	return expression_tree_mutator(node, pull_up_scalar_aggregate_mutator,
+								   context);
 }
 
 /*
@@ -1516,7 +1609,10 @@ pull_up_simple_subquery(PlannerInfo *root, Node *jtnode, RangeTblEntry *rte,
 	 * leave unoptimized SubLinks behind.
 	 */
 	if (subquery->hasSubLinks)
+	{
 		pull_up_sublinks(subroot);
+		pull_up_scalar_aggregate_sublinks(subroot);
+	}
 
 	/*
 	 * Similarly, preprocess its function RTEs to inline any set-returning

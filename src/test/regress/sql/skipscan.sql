@@ -28,6 +28,8 @@ EXPLAIN (COSTS OFF) SELECT DISTINCT ON (a) a, b, c FROM skipscan_t
   ORDER BY a, b;
 EXPLAIN (COSTS OFF) SELECT a, min(b) FROM skipscan_t GROUP BY a;
 EXPLAIN (COSTS OFF) SELECT a, max(b) FROM skipscan_t GROUP BY a;
+-- aggregate before grouping column must still label the grouping col
+EXPLAIN (COSTS OFF) SELECT min(b), a FROM skipscan_t GROUP BY a;
 EXPLAIN (COSTS OFF) SELECT a, count(*) FROM skipscan_t GROUP BY a;
 
 -- results

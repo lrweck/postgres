@@ -890,7 +890,10 @@ subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
 	 * processed just before pulling them up.
 	 */
 	if (parse->hasSubLinks)
+	{
 		pull_up_sublinks(root);
+		pull_up_scalar_aggregate_sublinks(root);
+	}
 
 	/*
 	 * Scan the rangetable for function RTEs, do const-simplification on them,
@@ -8667,6 +8670,24 @@ apply_scanjoin_target_to_paths(PlannerInfo *root,
 													  scanjoin_target);
 			lfirst(lc) = newpath;
 		}
+	}
+
+	/*
+	 * Loose-scan paths must remain IndexPaths (they are consumed directly by
+	 * make_loose_scan_path), so we cannot wrap them in ProjectionPaths like
+	 * the regular paths above.  Point their pathtarget at the scan/join
+	 * target instead; the index scan can project it, and this keeps the
+	 * sortgroupref labels needed by grouping on top of the loose path.
+	 */
+	foreach(lc, rel->loose_pathlist)
+	{
+		Path	   *subpath = (Path *) lfirst(lc);
+
+		if (tlist_same_exprs)
+			subpath->pathtarget->sortgrouprefs =
+				scanjoin_target->sortgrouprefs;
+		else
+			subpath->pathtarget = copy_pathtarget(scanjoin_target);
 	}
 
 	/*

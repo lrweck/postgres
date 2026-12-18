@@ -17,6 +17,8 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "catalog/pg_aggregate.h"
+#include "catalog/pg_namespace_d.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
@@ -33,11 +35,13 @@
 #include "optimizer/planner.h"
 #include "optimizer/prep.h"
 #include "optimizer/subselect.h"
+#include "parser/parse_oper.h"
 #include "parser/parse_relation.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 
 
 typedef struct convert_testexpr_context
@@ -94,7 +98,7 @@ static void inline_cte(PlannerInfo *root, CommonTableExpr *cte);
 static bool inline_cte_walker(Node *node, inline_cte_walker_context *context);
 static bool cte_referenced_only_in_sublinks(Query *parse, CommonTableExpr *cte);
 static bool sublink_testexpr_is_not_nullable(PlannerInfo *root, SubLink *sublink);
-static int	add_antijoin_rte(Query *parse);
+static int	add_outerjoin_rte(Query *parse, JoinType jointype);
 static bool simplify_EXISTS_query(PlannerInfo *root, Query *query);
 static Query *convert_EXISTS_to_ANY(PlannerInfo *root, Query *subselect,
 									Node **testexpr, List **paramIds);
@@ -1598,7 +1602,7 @@ convert_ANY_sublink_to_join(PlannerInfo *root, SubLink *sublink,
 	result->quals = quals;
 	result->alias = NULL;
 	/* a semijoin doesn't need an RTE, but see add_antijoin_rte() */
-	result->rtindex = under_not ? add_antijoin_rte(parse) : 0;
+	result->rtindex = under_not ? add_outerjoin_rte(parse, JOIN_ANTI) : 0;
 
 	return result;
 }
@@ -1930,34 +1934,377 @@ convert_EXISTS_sublink_to_join(PlannerInfo *root, SubLink *sublink,
 	result->quals = whereClause;
 	result->alias = NULL;
 	/* a semijoin doesn't need an RTE, but see add_antijoin_rte() */
-	result->rtindex = under_not ? add_antijoin_rte(parse) : 0;
+	result->rtindex = under_not ? add_outerjoin_rte(parse, JOIN_ANTI) : 0;
 
 	return result;
 }
 
 /*
- * add_antijoin_rte: make a join RTE for an antijoin built from a sublink
+ * correlation_equality_split
+ *		If the OpExpr is a plain equality between an inner and an outer Var,
+ *		return the two Vars.
+ */
+static bool
+correlation_equality_split(OpExpr *op, Var **inner_p, Var **outer_p)
+{
+	Node	   *left;
+	Node	   *right;
+	Var		   *inner;
+	Var		   *outer;
+
+	if (list_length(op->args) != 2)
+		return false;
+	left = (Node *) linitial(op->args);
+	right = (Node *) lsecond(op->args);
+	if (!IsA(left, Var) || !IsA(right, Var))
+		return false;
+
+	if (((Var *) left)->varlevelsup == 0 && ((Var *) right)->varlevelsup == 1)
+	{
+		inner = (Var *) left;
+		outer = (Var *) right;
+	}
+	else if (((Var *) right)->varlevelsup == 0 && ((Var *) left)->varlevelsup == 1)
+	{
+		inner = (Var *) right;
+		outer = (Var *) left;
+	}
+	else
+		return false;
+
+	if (inner->varattno <= 0 || outer->varattno <= 0)
+		return false;
+	*inner_p = inner;
+	*outer_p = outer;
+	return true;
+}
+
+static bool
+supported_scalar_aggregate(Aggref *agg, bool *is_count)
+{
+	char	   *aggname;
+
+	if (agg->agglevelsup != 0 || agg->aggkind != AGGKIND_NORMAL ||
+		agg->aggdistinct != NIL || agg->aggorder != NIL ||
+		agg->aggfilter != NULL || agg->aggdirectargs != NIL)
+		return false;
+
+	aggname = get_func_name(agg->aggfnoid);
+	if (aggname == NULL ||
+		get_func_namespace(agg->aggfnoid) != PG_CATALOG_NAMESPACE)
+		return false;
+
+	*is_count = false;
+	if (strcmp(aggname, "count") == 0)
+		*is_count = true;
+	else if (strcmp(aggname, "min") != 0 &&
+			 strcmp(aggname, "max") != 0 &&
+			 strcmp(aggname, "sum") != 0 &&
+			 strcmp(aggname, "avg") != 0)
+		return false;
+	return true;
+}
+
+/*
+ * convert_scalar_aggregate_sublink_to_join
+ *		Try to turn a correlated scalar aggregate EXPR_SUBLINK into a LEFT
+ *		JOIN with a grouped subquery.
  *
- * Giving the antijoin a relid, like an antijoin made by reducing a left join
+ * Only the safe, common shape is accepted: a single built-in min/max/sum/avg/
+ * count aggregate, no grouping/HAVING/DISTINCT/ORDER/LIMIT, and correlation
+ * predicates in the top-level AND list of the subquery's WHERE clause of the
+ * form "inner_var = outer_var".  The correlation predicates become join
+ * quals; the inner Vars become GROUP BY columns.  The subquery returns one
+ * row per key, so the LEFT JOIN preserves outer rows and yields NULL when no
+ * inner rows match (or 0 for count, via COALESCE).
+ *
+ * On success returns a JoinExpr with larg = NULL (caller inserts it into the
+ * jointree), and stores the replacement expression for the SubLink in
+ * *replacement.  Returns NULL without changing the caller's query when
+ * unsupported.
+ */
+JoinExpr *
+convert_scalar_aggregate_sublink_to_join(PlannerInfo *root, SubLink *sublink,
+										 Node **replacement)
+{
+	Query	   *parse = root->parse;
+	Query	   *subquery;
+	TargetEntry *te;
+	Aggref	   *agg;
+	bool		is_count;
+	List	   *quals;
+	List	   *remaining_quals = NIL;
+	List	   *corr_preds = NIL;
+	List	   *group_vars = NIL;
+	List	   *group_clauses = NIL;
+	List	   *new_tlist;
+	ListCell   *lc;
+	ParseState *pstate;
+	ParseNamespaceItem *nsitem;
+	RangeTblEntry *rte;
+	Index		rtindex;
+	RangeTblRef *rtr;
+	List	   *join_quals = NIL;
+	JoinExpr   *join;
+	int			ref = 0;
+	int			levelsup;
+
+	*replacement = NULL;
+	if (sublink->subLinkType != EXPR_SUBLINK ||
+		!IsA(sublink->subselect, Query))
+		return NULL;
+
+	subquery = copyObject((Query *) sublink->subselect);
+
+	if (subquery->commandType != CMD_SELECT ||
+		subquery->setOperations ||
+		subquery->cteList ||
+		subquery->hasSubLinks ||
+		subquery->hasRecursive ||
+		subquery->hasModifyingCTE ||
+		!subquery->hasAggs ||
+		subquery->groupClause ||
+		subquery->groupingSets ||
+		subquery->havingQual ||
+		subquery->windowClause ||
+		subquery->distinctClause ||
+		subquery->sortClause ||
+		subquery->limitOffset ||
+		subquery->limitCount ||
+		subquery->rowMarks ||
+		subquery->hasForUpdate ||
+		subquery->hasTargetSRFs ||
+		subquery->hasWindowFuncs ||
+		subquery->hasRowSecurity ||
+		subquery->hasDistinctOn ||
+		subquery->jointree == NULL)
+		return NULL;
+
+	if (list_length(subquery->targetList) != 1)
+		return NULL;
+	te = linitial_node(TargetEntry, subquery->targetList);
+	if (te->resjunk || te->resno != 1 || !IsA(te->expr, Aggref))
+		return NULL;
+	agg = (Aggref *) te->expr;
+	if (!supported_scalar_aggregate(agg, &is_count))
+		return NULL;
+	if (contain_volatile_functions((Node *) subquery))
+		return NULL;
+
+	quals = subquery->jointree->quals ?
+		make_ands_implicit((Expr *) subquery->jointree->quals) : NIL;
+
+	foreach(lc, quals)
+	{
+		Node	   *q = (Node *) lfirst(lc);
+
+		if (IsA(q, OpExpr))
+		{
+			OpExpr	   *op = (OpExpr *) q;
+			Var		   *inner;
+			Var		   *outer;
+			TypeCacheEntry *typentry;
+
+			if (!correlation_equality_split(op, &inner, &outer))
+			{
+				remaining_quals = lappend(remaining_quals, q);
+				continue;
+			}
+
+			if (exprType((Node *) inner) != exprType((Node *) outer) ||
+				exprCollation((Node *) inner) != exprCollation((Node *) outer))
+				return NULL;
+
+			typentry = lookup_type_cache(exprType((Node *) inner),
+										 TYPECACHE_EQ_OPR);
+			if (!OidIsValid(typentry->eq_opr) ||
+				op->opno != typentry->eq_opr ||
+				!op_strict(op->opno) ||
+				contain_volatile_functions((Node *) q))
+				return NULL;
+
+			corr_preds = lappend(corr_preds, q);
+		}
+		else
+			remaining_quals = lappend(remaining_quals, q);
+	}
+
+	if (corr_preds == NIL)
+		return NULL;
+
+	subquery->jointree->quals = remaining_quals ?
+		(Node *) make_ands_explicit(remaining_quals) : NULL;
+
+	/*
+	 * Nothing may still refer to the enclosing query after removing the
+	 * extracted equalities.  The +1 covers pull_up_simple_subquery(), which
+	 * gives its temporary subroot the parent's query_level even though the
+	 * subquery it analyzes is one level deeper.
+	 */
+	for (levelsup = 1; levelsup <= root->query_level + 1; levelsup++)
+	{
+		if (contain_vars_of_level((Node *) subquery, levelsup))
+			return NULL;
+	}
+
+	/* Append each distinct inner correlation Var to GROUP BY and the tlist. */
+	new_tlist = list_copy(subquery->targetList);
+	foreach(lc, corr_preds)
+	{
+		OpExpr	   *op = lfirst_node(OpExpr, lc);
+		Var		   *inner;
+		Var		   *outer;
+		bool		seen = false;
+		ListCell   *glc;
+
+		correlation_equality_split(op, &inner, &outer);
+		foreach(glc, group_vars)
+		{
+			if (equal((Node *) inner, (Node *) lfirst(glc)))
+			{
+				seen = true;
+				break;
+			}
+		}
+		if (!seen)
+		{
+			TargetEntry *gte;
+			SortGroupClause *sgc;
+			Oid			sortop,
+						eqop;
+			bool		hashable;
+
+			get_sort_group_operators(exprType((Node *) inner),
+									 false, true, false,
+									 &sortop, &eqop, NULL, &hashable);
+			ref++;
+			gte = makeTargetEntry((Expr *) copyObject(inner),
+								  list_length(new_tlist) + 1,
+								  pstrdup("?column?"), false);
+			gte->ressortgroupref = ref;
+			new_tlist = lappend(new_tlist, gte);
+
+			sgc = makeNode(SortGroupClause);
+			sgc->tleSortGroupRef = ref;
+			sgc->eqop = eqop;
+			sgc->sortop = sortop;
+			sgc->reverse_sort = false;
+			sgc->nulls_first = false;
+			sgc->hashable = hashable;
+			group_clauses = lappend(group_clauses, sgc);
+			group_vars = lappend(group_vars, inner);
+		}
+	}
+	subquery->targetList = new_tlist;
+	subquery->groupClause = group_clauses;
+
+	/* Add the grouped subquery to the outer range table. */
+	pstate = make_parsestate(NULL);
+	nsitem = addRangeTableEntryForSubquery(pstate, subquery, NULL, false, true);
+	rte = nsitem->p_rte;
+	parse->rtable = lappend(parse->rtable, rte);
+	rtindex = list_length(parse->rtable);
+
+	rtr = makeNode(RangeTblRef);
+	rtr->rtindex = rtindex;
+
+	/* Turn the extracted equalities into join quals against the RTE columns. */
+	foreach(lc, corr_preds)
+	{
+		OpExpr	   *op = lfirst_node(OpExpr, lc);
+		Var		   *inner;
+		Var		   *outer;
+		Var		   *outvar;
+		Var		   *inner_out;
+		int			pos = 0;
+		ListCell   *glc;
+
+		correlation_equality_split(op, &inner, &outer);
+		foreach(glc, group_vars)
+		{
+			if (equal((Node *) inner, (Node *) lfirst(glc)))
+				break;
+			pos++;
+		}
+		Assert(pos < list_length(group_vars));
+
+		outvar = (Var *) copyObject(outer);
+		outvar->varlevelsup = 0;
+		inner_out = makeVar(rtindex, (AttrNumber) (pos + 2),
+							exprType((Node *) inner),
+							exprTypmod((Node *) inner),
+							exprCollation((Node *) inner), 0);
+		join_quals = lappend(join_quals,
+							 make_opclause(op->opno, BOOLOID, false,
+										   (Expr *) outvar,
+										   (Expr *) inner_out,
+										   op->opcollid, op->inputcollid));
+	}
+
+	/* Create the join RTE now so the replacement Var can carry its nullingrel. */
+	join = makeNode(JoinExpr);
+	join->jointype = JOIN_LEFT;
+	join->isNatural = false;
+	join->larg = NULL;			/* caller fills this in */
+	join->rarg = (Node *) rtr;
+	join->usingClause = NIL;
+	join->join_using_alias = NULL;
+	join->quals = (Node *) make_ands_explicit(join_quals);
+	join->alias = NULL;
+	join->rtindex = add_outerjoin_rte(parse, JOIN_LEFT);
+
+	/* Build the expression that replaces the SubLink. */
+	{
+		Var		   *resvar = makeVar(rtindex, 1,
+									agg->aggtype,
+									exprTypmod((Node *) agg),
+									exprCollation((Node *) agg), 0);
+
+		resvar->varnullingrels = bms_make_singleton(join->rtindex);
+		if (is_count)
+		{
+			CoalesceExpr *cexpr = makeNode(CoalesceExpr);
+			Const	   *zero;
+
+			zero = makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
+							 Int64GetDatum(0), false, true);
+			cexpr->coalescetype = agg->aggtype;
+			cexpr->coalescecollid = agg->aggcollid;
+			cexpr->args = list_make2(resvar, zero);
+			cexpr->location = sublink->location;
+			*replacement = (Node *) cexpr;
+		}
+		else
+			*replacement = (Node *) resvar;
+	}
+
+	return join;
+}
+
+/*
+ * add_outerjoin_rte: make a minimal join RTE for an internally built outer
+ * join (an antijoin from a sublink, or a left join from scalar-aggregate
+ * decorrelation).
+ *
+ * Giving the join a relid, like an antijoin made by reducing a left join
  * has, is what tells the rest of the planner that anything coming from above
  * the join must not be evaluated within its RHS.  Normally nothing above can
  * reference the RHS at all, but a PlaceHolderVar whose phrels cover the whole
  * join can make a qual appear to; the join's relid in phrels then keeps such
  * a qual from being pushed down into the RHS, where it would have the
- * opposite of the intended effect.  (For a semijoin that would be harmless,
- * so those are left without a relid.)
+ * opposite of the intended effect.
  *
  * Returns the new RTE's index.
  */
 static int
-add_antijoin_rte(Query *parse)
+add_outerjoin_rte(Query *parse, JoinType jointype)
 {
 	RangeTblEntry *rte;
 
 	/* Manufacture a join RTE to use. */
 	rte = makeNode(RangeTblEntry);
 	rte->rtekind = RTE_JOIN;
-	rte->jointype = JOIN_ANTI;
+	rte->jointype = jointype;
 	rte->joinmergedcols = 0;
 	rte->joinaliasvars = NIL;	/* nothing can reference the join's output */
 	rte->joinleftcols = NIL;	/* so it has no columns */
@@ -1965,7 +2312,7 @@ add_antijoin_rte(Query *parse)
 	rte->join_using_alias = NULL;
 
 	rte->alias = NULL;
-	rte->eref = makeAlias("*ANTI*", NIL);
+	rte->eref = makeAlias(jointype == JOIN_ANTI ? "*ANTI*" : "*LEFT*", NIL);
 	rte->lateral = false;
 	rte->inh = false;
 	rte->inFromCl = false;		/* not something the user wrote in FROM */
